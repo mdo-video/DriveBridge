@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.7.0-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>9')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.8.0-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>10')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -92,9 +92,13 @@ object DriveBridgeDiagnostics {
 
     private fun report(ctx: Context): String = buildString {
         val settings = Settings(ctx)
-        appendLine("DriveBridge 0.7 — Wireless diagnostics")
+        appendLine("DriveBridge 0.8 — Wireless diagnostics")
         appendLine("Android " + Build.VERSION.RELEASE + " / API " + Build.VERSION.SDK_INT)
         appendLine("Supported ABIs: " + Build.SUPPORTED_ABIS.joinToString())
+        appendLine("Process architecture: " + (if (android.os.Process.is64Bit()) "64-bit" else "32-bit"))
+        appendLine("Process uptime: " + ((SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime()) / 1000L) + "s")
+        appendLine("Video settings: resolution ID " + settings.resolutionId + ", " + settings.fpsLimit + " fps")
+
         appendLine("Installed APK: " + (java.io.File(ctx.applicationInfo.sourceDir).length() / 1048576.0).let { String.format(java.util.Locale.US, "%.2f MiB", it) })
         val runtime = Runtime.getRuntime()
         appendLine("Java heap used: " + ((runtime.totalMemory() - runtime.freeMemory()) / 1048576L) + " MiB")
@@ -299,7 +303,7 @@ object DriveBridgeUpdater {
         val url = URL(link)
         require(url.protocol == "https" && url.host == "github.com" &&
             url.path.startsWith("/mdo-video/DriveBridge/releases/download/") &&
-            url.path.endsWith(".apk")) { "URL aggiornamento non valido" }
+            (url.path.endsWith(".apk") || url.path.endsWith(".apk.zip"))) { "URL aggiornamento non valido" }
         val dir = File(ctx.cacheDir, "drivebridge_updates").apply { mkdirs() }
         val apk = File(dir, "DriveBridge-update.apk")
         val tmp = File(dir, "download.part.apk")
@@ -311,18 +315,31 @@ object DriveBridgeUpdater {
             check(conn.responseCode == 200) { "HTTP " + conn.responseCode }
             val maxBytes = 150L * 1024 * 1024
             var total = 0L
-            conn.inputStream.use { input ->
-                tmp.outputStream().use { output ->
-                    val buffer = ByteArray(32768)
-                    while (true) {
-                        coroutineContext.ensureActive()
-                        val size = input.read(buffer)
-                        if (size < 0) break
-                        total += size
-                        check(total <= maxBytes) { "APK troppo grande" }
-                        output.write(buffer, 0, size)
+            conn.inputStream.use { raw ->
+                val zipped = url.path.endsWith(".apk.zip")
+                val zip = if (zipped) java.util.zip.ZipInputStream(raw) else null
+                val input = zip ?: raw
+                try {
+                    if (zip != null) {
+                        val entry = zip.nextEntry ?: error("Archivio vuoto")
+                        check(!entry.isDirectory && entry.name.endsWith(".apk") && !entry.name.contains('/') && !entry.name.contains('\\')) { "Archivio non valido" }
                     }
-                }
+                    tmp.outputStream().use { output ->
+                        val buffer = ByteArray(32768)
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val size = input.read(buffer)
+                            if (size < 0) break
+                            total += size
+                            check(total <= maxBytes) { "APK troppo grande" }
+                            output.write(buffer, 0, size)
+                        }
+                    }
+                    if (zip != null) {
+                        zip.closeEntry()
+                        check(zip.nextEntry == null) { "Archivio con più file" }
+                    }
+                } finally { zip?.close() }
             }
             val pm = ctx.packageManager
             val archive = pm.getPackageArchiveInfo(tmp.absolutePath, PackageManager.GET_SIGNATURES)
@@ -358,6 +375,29 @@ def add_ota(root):
     checker = base / "utils/UpdateChecker.kt"
     source = checker.read_text(encoding="utf-8")
     source = source.replace("andreknieriem/open-headunit", "mdo-video/DriveBridge").replace("OpenHeadunit-App", "DriveBridge-App")
+    # Keep version parsing based on the canonical APK name, but choose the Lite payload
+    # matching the device's supported ABI when available.
+    anchor = "assets = assetPairs(rel.optJSONArray(\"assets\"))"
+    if source.count(anchor) != 1:
+        raise ValueError("OTA asset selection anchor changed")
+    source = source.replace(anchor, "assets = driveBridgeAssets(rel.optJSONArray(\"assets\"))", 1)
+    anchor = "    private fun assetPairs(assets: JSONArray?): List<Pair<String, String>> {"
+    source = source.replace(anchor, '''    private fun driveBridgeAssets(assets: JSONArray?): List<Pair<String, String>> {
+        val pairs = assetPairs(assets)
+        val universal = pairs.firstOrNull { (name, url) ->
+            name.startsWith("DriveBridge_") && name.endsWith(".apk") && url.isNotBlank()
+        } ?: return pairs.filter { it.first.endsWith(".apk") }
+        val version = universal.first.removePrefix("DriveBridge_").removeSuffix(".apk")
+        val preferred = Build.SUPPORTED_ABIS.firstNotNullOfOrNull { abi ->
+            if (abi == "arm64-v8a" || abi == "armeabi-v7a")
+                pairs.firstOrNull { it.first == "DriveBridge-" + abi + "-" + version + ".apk.zip" && it.second.isNotBlank() }
+            else null
+        }
+        // Expose the canonical filename to the existing version policy, with the selected URL.
+        return listOf(universal.first to (preferred?.second ?: universal.second))
+    }
+
+''' + anchor, 1)
     checker.write_text(source, encoding="utf-8")
     manifest = root / "app/src/main/AndroidManifest.xml"
     source = manifest.read_text(encoding="utf-8")
@@ -1029,6 +1069,34 @@ class DriveBridgeSettings(
         toggle(connection, "Connessione USB automatica", "Avvia la connessione con un solo dispositivo USB compatibile", settings.autoConnectSingleUsbDevice) {
             settings.autoConnectSingleUsbDevice = it
         }
+        val performance = section("PRESTAZIONI VIDEO")
+        lateinit var videoValue: TextView
+        fun videoSummary(): String {
+            val resolution = com.andrerinas.openheadunit.utils.Settings.Resolution.fromId(settings.resolutionId)?.resName ?: "Auto"
+            return resolution + " · " + settings.fpsLimit + " fps"
+        }
+        videoValue = row(performance, "Profilo video", videoSummary()) {
+            val labels = arrayOf("Lite · 480p / 30 fps", "Bilanciato · 720p / 30 fps", "Fluido · Auto / 60 fps")
+            val current = when {
+                settings.resolutionId == 1 && settings.fpsLimit == 30 -> 0
+                settings.resolutionId == 2 && settings.fpsLimit == 30 -> 1
+                settings.resolutionId == 0 && settings.fpsLimit == 60 -> 2
+                else -> -1
+            }
+            var selected = current
+            AlertDialog.Builder(host).setTitle("Profilo video")
+                .setSingleChoiceItems(labels, current) { _, which -> selected = which }
+                .setNegativeButton("Annulla", null)
+                .setPositiveButton("Applica") { _, _ ->
+                    if (selected in labels.indices) {
+                        settings.resolutionId = intArrayOf(1, 2, 0)[selected]
+                        settings.fpsLimit = if (selected == 2) 60 else 30
+                        videoValue.text = videoSummary()
+                        android.widget.Toast.makeText(host, "Profilo salvato: valido dalla prossima connessione", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }.show()
+        }
+        performance.full(text("Il profilo Lite riduce la risoluzione e la frequenza richieste al telefono. Puoi mantenere la configurazione attuale o cambiarla manualmente nelle impostazioni avanzate.", 12f, muted), 8)
         val power = section("ALIMENTAZIONE AUTO")
         powerStatus = text(powerLabel(), 13f, accent, true)
         power.full(powerStatus!!, 8)
