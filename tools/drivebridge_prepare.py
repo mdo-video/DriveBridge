@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.14.1-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>20')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.15.0-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>21')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -47,6 +47,7 @@ def prepare(root):
     add_dedicated_startup(root)
     add_power_return_intro(root)
     improve_power_intro_trigger(root)
+    add_delayed_power_wake(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -2240,6 +2241,155 @@ def improve_power_intro_trigger(root):
             intent.removeExtra(EXTRA_LAUNCH_SOURCE)
             return
         }''')
+    p.write_text(source, encoding="utf-8")
+
+
+def add_delayed_power_wake(root):
+    base = root / "app/src/main/java/com/andrerinas/openheadunit"
+    def once(source, old, new):
+        if source.count(old) != 1:
+            raise ValueError("Delayed wake anchor changed: " + old)
+        return source.replace(old, new, 1)
+
+    p = base / "drivebridge/DriveBridgeDeviceMode.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, "    fun powerIntro(context: Context): Boolean =", '''    private val wakeDelays = intArrayOf(0, 3, 5, 10, 15)
+
+    fun wakeDelay(context: Context): Int {
+        val value = context.getSharedPreferences("drivebridge_startup", Context.MODE_PRIVATE)
+            .getInt("wake_delay_seconds", 5)
+        return if (value in wakeDelays) value else 5
+    }
+
+    fun setWakeDelay(context: Context, value: Int) {
+        if (value !in wakeDelays) return
+        context.getSharedPreferences("drivebridge_startup", Context.MODE_PRIVATE)
+            .edit().putInt("wake_delay_seconds", value).apply()
+    }
+
+    fun canDelayWake(context: Context): Boolean = try {
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+        Settings(context).externalPowerDisconnect &&
+            (Settings(context).enableCarLauncher || CarLauncherManager.isDefaultLauncher(context)) &&
+            !km.isKeyguardSecure && !km.isDeviceSecure && !km.isDeviceLocked &&
+            com.andrerinas.openheadunit.utils.ScreenPower.hasLockGrant(context)
+    } catch (_: Exception) { false }
+
+    fun powerIntro(context: Context): Boolean =''')
+    p.write_text(source, encoding="utf-8")
+
+    p = base / "drivebridge/DriveBridgeSettings.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, '        lateinit var delayValue: TextView\n        delayValue = row(power, "Ritardo standby"', '''        lateinit var wakeDelayValue: TextView
+        fun wakeDelayLabel(): String {
+            val seconds = DriveBridgeDeviceMode.wakeDelay(host)
+            return if (seconds == 0) "Immediato" else "$seconds secondi"
+        }
+        wakeDelayValue = row(power, "Ritardo risveglio display", wakeDelayLabel()) {
+            val options = intArrayOf(0, 3, 5, 10, 15)
+            val labels = options.map { if (it == 0) "Immediato" else "$it secondi" }.toTypedArray()
+            var selected = options.indexOf(DriveBridgeDeviceMode.wakeDelay(host)).coerceAtLeast(0)
+            AlertDialog.Builder(host).setTitle("Ritardo risveglio display")
+                .setSingleChoiceItems(labels, selected) { _, which -> selected = which }
+                .setNegativeButton("Annulla", null)
+                .setPositiveButton("Applica") { _, _ ->
+                    DriveBridgeDeviceMode.setWakeDelay(host, options[selected])
+                    wakeDelayValue.text = wakeDelayLabel()
+                }.show()
+        }
+        power.full(text("Prova a lasciare il display spento al ritorno della corrente. Richiede autorizzazione blocco schermo e nessun PIN. Se la proiezione è già attiva, non viene interrotta. EMUI può comunque mostrare la ricarica.", 12f, muted), 8)
+        lateinit var delayValue: TextView
+        delayValue = row(power, "Ritardo standby"''')
+    p.write_text(source, encoding="utf-8")
+
+    p = base / "aap/AapService.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, "    private var dbLastIntroLaunch = -1L", '''    private var dbDisplayWakeJob: Job? = null
+    private var dbDisplayWakeUntil = 0L
+    private var dbDisplayRelockAttempted = false
+
+    private fun dbDisplayWakePending(): Boolean =
+        dbDisplayWakeUntil > SystemClock.elapsedRealtime()
+
+    private fun cancelDbDisplayWake() {
+        dbDisplayWakeUntil = 0L
+        dbDisplayWakeJob?.cancel()
+        dbDisplayWakeJob = null
+    }
+
+    // One best-effort re-lock per charger return. Never repeatedly fight the power
+    // button or interfere with a live / forming projection.
+    private fun dbTryKeepDisplayDark() {
+        if (!dbDisplayWakePending() || dbDisplayRelockAttempted ||
+            isSessionUpOrForming() || SettingsActivity.isVisible ||
+            !com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.canDelayWake(this) ||
+            ScreenPower.isInteractive(this) != true) return
+        dbDisplayRelockAttempted = true
+        val off = ScreenPower.turnOff(this)
+        com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power display: re-lock result=$off")
+    }
+
+    private fun dbBeginDisplayWakeDelay(parked: Boolean) {
+        val seconds = com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.wakeDelay(this)
+        if (!parked || seconds <= 0 || isSessionUpOrForming() ||
+            SettingsActivity.isVisible ||
+            !com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.canDelayWake(this)) return
+        cancelDbDisplayWake()
+        dbDisplayRelockAttempted = false
+        val duration = seconds * 1000L
+        dbDisplayWakeUntil = SystemClock.elapsedRealtime() + duration
+        com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power display: delaying wake by ${seconds}s")
+        dbDisplayWakeJob = serviceScope.launch {
+            val hold = holdCpuFor(duration + 2000L)
+            try {
+                while (dbDisplayWakePending()) {
+                    delay(minOf(250L, (dbDisplayWakeUntil - SystemClock.elapsedRealtime()).coerceAtLeast(1L)))
+                }
+                dbDisplayWakeUntil = 0L
+                dbDisplayWakeJob = null
+                if (isExternalPowerPresent() &&
+                    App.provide(this@AapService).settings.externalPowerDisconnect &&
+                    !SettingsActivity.isVisible) {
+                    com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power display: delay elapsed")
+                    turnScreenOn("external power back")
+                }
+            } finally {
+                if (hold?.isHeld == true) hold.release()
+            }
+        }
+        dbTryKeepDisplayDark()
+    }
+
+    private var dbLastIntroLaunch = -1L''')
+    # Start visual hold before the original return handler, but after resetting the
+    # inferred ACC-loss timestamp. Session rearm itself stays unchanged.
+    source = once(source, '                    powerDisconnectedTimestamp = 0L\n                    // On some head units, power connected', '''                    powerDisconnectedTimestamp = 0L
+                    dbBeginDisplayWakeDelay(dbParked || externalPowerTurnedScreenOff)
+                    // On some head units, power connected''')
+    source = once(source, '                    dbPowerLostAt = SystemClock.elapsedRealtime()\n                    AppLog.i("WakeDetect: POWER_DISCONNECTED")', '''                    cancelDbDisplayWake()
+                    dbPowerLostAt = SystemClock.elapsedRealtime()
+                    AppLog.i("WakeDetect: POWER_DISCONNECTED")''')
+    # Suppress just the normal screen-on-triggered UI during the short hold.
+    # Keep the wake detector and reconnection policy intact.
+    source = once(source, '                    if (settings.autoStartOnScreenOn) {\n                        AppLog.i("WakeDetect: start-on-screen-on enabled, triggering auto-start")', '''                    if (dbDisplayWakePending() && !isSessionUpOrForming()) {
+                        dbTryKeepDisplayDark()
+                    } else if (settings.autoStartOnScreenOn) {
+                        AppLog.i("WakeDetect: start-on-screen-on enabled, triggering auto-start")''')
+    source = once(source, '    internal fun turnScreenOn(source: String) {', '''    internal fun turnScreenOn(source: String) {
+        if (source == "external power back" && dbDisplayWakePending()) {
+            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power display: wake deferred")
+            return
+        }''')
+    # An already available projection takes priority over an artificial wait.
+    # Cancel the hold rather than launch Home over a ready Android Auto session.
+    source = once(source, '    private fun launchAapProjectionActivity(allowNotificationFallback: Boolean = true): Boolean {', '''    private fun launchAapProjectionActivity(allowNotificationFallback: Boolean = true): Boolean {
+        if (dbDisplayWakePending() && commManager.isConnected) {
+            cancelDbDisplayWake()
+            ScreenPower.wakeBriefly(this)
+            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power display: projection ready; releasing delay early")
+        }''')
+    source = once(source, '    override fun onDestroy() {', '''    override fun onDestroy() {
+        cancelDbDisplayWake()''')
     p.write_text(source, encoding="utf-8")
 
 if __name__ == "__main__":
