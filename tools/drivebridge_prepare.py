@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.2.1-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>3')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.2.2-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>4')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -33,6 +33,7 @@ def prepare(root):
             if updated != original:
                 path.write_text(updated, encoding="utf-8")
     add_diagnostics(root)
+    add_ota(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -87,7 +88,7 @@ object DriveBridgeDiagnostics {
 
     private fun report(ctx: Context): String = buildString {
         val settings = Settings(ctx)
-        appendLine("DriveBridge 0.2.1 — Wireless diagnostics")
+        appendLine("DriveBridge 0.2.2 — Wireless diagnostics")
         appendLine("Android " + Build.VERSION.RELEASE + " / API " + Build.VERSION.SDK_INT)
         appendLine("Wi-Fi: " + status { (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.isWifiEnabled })
         appendLine("Wi-Fi Direct: " + status { ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT) })
@@ -249,6 +250,151 @@ def add_diagnostics(root):
         target = res / folder
         target.mkdir(exist_ok=True)
         (target / "drivebridge_strings.xml").write_text('<resources><string name="drivebridge_diagnostics">' + label + '</string></resources>', encoding="utf-8")
+
+UPDATER = r"""package com.andrerinas.openheadunit.utils
+
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
+import androidx.core.content.FileProvider
+import com.andrerinas.openheadunit.BuildConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
+import java.io.File
+import java.net.URL
+import javax.net.ssl.HttpsURLConnection
+import kotlin.coroutines.coroutineContext
+
+object DriveBridgeUpdater {
+    fun permissionGranted(ctx: Context): Boolean = ctx.packageManager.canRequestPackageInstalls()
+
+    fun requestPermission(ctx: Context) {
+        ctx.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + ctx.packageName)))
+    }
+
+    @Suppress("DEPRECATION")
+    suspend fun download(ctx: Context, link: String): File = withContext(Dispatchers.IO) {
+        val url = URL(link)
+        require(url.protocol == "https" && url.host == "github.com" &&
+            url.path.startsWith("/mdo-video/DriveBridge/releases/download/") &&
+            url.path.endsWith(".apk")) { "URL aggiornamento non valido" }
+        val dir = File(ctx.cacheDir, "drivebridge_updates").apply { mkdirs() }
+        val apk = File(dir, "DriveBridge-update.apk")
+        val tmp = File(dir, "download.part")
+        tmp.delete()
+        val conn = url.openConnection() as HttpsURLConnection
+        conn.connectTimeout = 15000
+        conn.readTimeout = 30000
+        try {
+            check(conn.responseCode == 200) { "HTTP " + conn.responseCode }
+            val maxBytes = 150L * 1024 * 1024
+            var total = 0L
+            conn.inputStream.use { input ->
+                tmp.outputStream().use { output ->
+                    val buffer = ByteArray(32768)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val size = input.read(buffer)
+                        if (size < 0) break
+                        total += size
+                        check(total <= maxBytes) { "APK troppo grande" }
+                        output.write(buffer, 0, size)
+                    }
+                }
+            }
+            val pm = ctx.packageManager
+            val archive = pm.getPackageArchiveInfo(tmp.absolutePath, PackageManager.GET_SIGNATURES)
+                ?: error("APK non valido")
+            val installed = pm.getPackageInfo(ctx.packageName, PackageManager.GET_SIGNATURES)
+            check(archive.packageName == ctx.packageName) { "Pacchetto non corrispondente" }
+            check(archive.versionCode > installed.versionCode) { "Versione non più recente" }
+            val oldSignatures = installed.signatures?.toSet().orEmpty()
+            val newSignatures = archive.signatures?.toSet().orEmpty()
+            check(oldSignatures.isNotEmpty() && oldSignatures == newSignatures) { "Firma APK non corrispondente" }
+            apk.delete()
+            check(tmp.renameTo(apk)) { "Impossibile salvare aggiornamento" }
+            apk
+        } finally {
+            conn.disconnect()
+            tmp.delete()
+        }
+    }
+
+    fun install(ctx: Context, apk: File) {
+        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", apk)
+        ctx.startActivity(Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        })
+    }
+}
+"""
+
+def add_ota(root):
+    base = root / "app/src/main/java/com/andrerinas/openheadunit"
+    (base / "utils/DriveBridgeUpdater.kt").write_text(UPDATER, encoding="utf-8")
+    checker = base / "utils/UpdateChecker.kt"
+    source = checker.read_text(encoding="utf-8")
+    source = source.replace("andreknieriem/open-headunit", "mdo-video/DriveBridge").replace("OpenHeadunit-App", "DriveBridge-App")
+    checker.write_text(source, encoding="utf-8")
+    manifest = root / "app/src/main/AndroidManifest.xml"
+    source = manifest.read_text(encoding="utf-8")
+    if "android.permission.REQUEST_INSTALL_PACKAGES" not in source:
+        anchor = '    <uses-permission android:name="android.permission.INTERNET" />'
+        if source.count(anchor) != 1:
+            raise ValueError("Manifest Internet permission anchor missing")
+        source = source.replace(anchor, anchor + '\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />')
+    manifest.write_text(source, encoding="utf-8")
+    settings = base / "main/SettingsFragment.kt"
+    source = settings.read_text(encoding="utf-8")
+    anchor = "                                UpdateChecker.openGitHubReleases(ctx, link)"
+    if source.count(anchor) != 1:
+        raise ValueError("Update action anchor changed")
+    source = source.replace(anchor, """                                if (apk) downloadDriveBridgeUpdate(link)
+                                else UpdateChecker.openGitHubReleases(ctx, link)""", 1)
+    anchor = "    private fun handleCheckForUpdates() {"
+    if source.count(anchor) != 1:
+        raise ValueError("Update method anchor changed")
+    source = source.replace(anchor, """    private fun downloadDriveBridgeUpdate(link: String) {
+        val ctx = context ?: return
+        val updater = com.andrerinas.openheadunit.utils.DriveBridgeUpdater
+        if (!updater.permissionGranted(ctx)) {
+            MaterialAlertDialogBuilder(ctx, R.style.DarkAlertDialog)
+                .setTitle("Autorizzazione aggiornamenti")
+                .setMessage("Consenti l’installazione di app da DriveBridge, quindi torna qui e controlla di nuovo gli aggiornamenti.")
+                .setPositiveButton("Impostazioni") { _, _ -> updater.requestPermission(ctx) }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+            return
+        }
+        val progress = MaterialAlertDialogBuilder(ctx, R.style.DarkAlertDialog)
+            .setTitle("Aggiornamento DriveBridge")
+            .setMessage("Download e verifica della firma in corso…")
+            .setCancelable(false)
+            .create()
+        progress.show()
+        viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val file = updater.download(ctx, link)
+                if (isAdded) updater.install(ctx, file)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isAdded) MaterialAlertDialogBuilder(ctx, R.style.DarkAlertDialog)
+                    .setTitle("Aggiornamento non riuscito")
+                    .setMessage(e.message ?: "Errore durante il download")
+                    .setPositiveButton(android.R.string.ok, null).show()
+            } finally {
+                progress.dismiss()
+            }
+        }
+    }
+
+""" + anchor, 1)
+    settings.write_text(source, encoding="utf-8")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
