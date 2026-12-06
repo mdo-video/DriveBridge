@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.16.1-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>24')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.16.2-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>25')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -50,6 +50,7 @@ def prepare(root):
     add_delayed_power_wake(root)
     repair_api26_display_wake(root)
     add_timed_power_sequence(root)
+    isolate_power_intro_wireless(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -2950,6 +2951,75 @@ class DriveBridgePowerIntroActivity : Activity() {
     source = p.read_text(encoding="utf-8")
     source = once(source, "        } else if (intent.action == ProjectionActivityRequest.action){", '''        } else if (intent.action == ProjectionActivityRequest.action){
             if (com.andrerinas.openheadunit.aap.AapService.instance?.dbPowerSequenceActive() == true) return''')
+    p.write_text(source, encoding="utf-8")
+
+
+def isolate_power_intro_wireless(root):
+    base = root / "app/src/main/java/com/andrerinas/openheadunit"
+    def once(source, old, new):
+        if source.count(old) != 1:
+            raise ValueError("Isolated intro anchor changed: " + old)
+        return source.replace(old, new, 1)
+
+    p = base / "aap/AapService.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, "    private var dbSequenceToken = -1L", '''    private var dbSequenceWirelessPending = false
+    private var dbSequenceToken = -1L''')
+    source = once(source, "    private fun startWirelessForSettings() {", '''    private fun startWirelessForSettings() {
+        // On this tablet a radio bring-up coincided with the intro Activity being
+        // paused. Do not start a new radio attempt during the parked-return sequence.
+        // Preserve the existing request and execute it exactly once at release.
+        if (dbPowerSequenceActive()) {
+            dbSequenceWirelessPending = true
+            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Timed intro: wireless rearm queued")
+            return
+        }''')
+    source = once(source, '''        dbSequenceToken = -1L
+        dbSequenceJob?.cancel()
+        dbSequenceJob = null
+        com.andrerinas.openheadunit.drivebridge.DriveBridgePowerIntroActivity.close()
+        if (!showProjection || !isExternalPowerPresent() || SettingsActivity.isVisible) return
+        com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Timed intro: releasing projection")
+        when (commManager.connectionState.value) {''', '''        dbSequenceToken = -1L
+        dbSequenceJob?.cancel()
+        dbSequenceJob = null
+        val rearmWireless = dbSequenceWirelessPending
+        dbSequenceWirelessPending = false
+        com.andrerinas.openheadunit.drivebridge.DriveBridgePowerIntroActivity.close()
+        if (!showProjection || !isExternalPowerPresent()) return
+        // If a settings screen is open, the existing settings policy itself
+        // holds the rearm until it closes. Do not lose the deferred request.
+        if (rearmWireless && !commManager.isConnected &&
+            App.provide(this).settings.externalPowerDisconnect &&
+            App.provide(this).settings.showsWifi()) {
+            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Timed intro: executing queued wireless rearm")
+            startWirelessForSettings()
+        }
+        if (SettingsActivity.isVisible) return
+        com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Timed intro: releasing projection")
+        when (commManager.connectionState.value) {''')
+    source = once(source, '''            dbSequenceToken = SystemClock.elapsedRealtime()
+            dbSequenceVideoDone = false''', '''            dbSequenceToken = SystemClock.elapsedRealtime()
+            dbSequenceWirelessPending = false
+            dbSequenceVideoDone = false''')
+    source = once(source, '''                        rearmNativeHotspotAfterWake("SCREEN_ON after ${offSec}s sleep")''', '''                        if (!dbPowerSequenceActive()) rearmNativeHotspotAfterWake("SCREEN_ON after ${offSec}s sleep")''')
+    p.write_text(source, encoding="utf-8")
+
+    p = base / "drivebridge/DriveBridgeSettings.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, "Riproduce una volta il video già scelto nella schermata di caricamento. Android Auto non aspetta la fine del filmato.", "Riproduce una volta il video già scelto nella schermata di caricamento. Con risveglio ritardato, il riarmo wireless attende la fine del video.")
+    p.write_text(source, encoding="utf-8")
+
+    p = base / "drivebridge/DriveBridgePowerIntroActivity.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, '''    override fun onPause() {
+        resumed = false''', '''    override fun onStop() {
+        logState("window stopped")
+        super.onStop()
+    }
+
+    override fun onPause() {
+        resumed = false''')
     p.write_text(source, encoding="utf-8")
 
 if __name__ == "__main__":
