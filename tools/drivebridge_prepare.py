@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.13.0-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>18')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.14.0-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>19')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -45,6 +45,7 @@ def prepare(root):
     polish_tablet_ui(root)
     add_video_telemetry(root)
     add_dedicated_startup(root)
+    add_power_return_intro(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -1966,6 +1967,159 @@ def add_dedicated_startup(root):
     p = base / "aap/AapService.kt"
     source = p.read_text(encoding="utf-8")
     source = once(source, '.setContentTitle("Open Headunit")', '.setContentTitle(getString(R.string.app_name))')
+    p.write_text(source, encoding="utf-8")
+
+
+def add_power_return_intro(root):
+    # Reuse the user's existing custom loading video, never bundle their personal file.
+    # Only the dedicated Home with car-power mode enabled can raise this optional intro.
+    base = root / "app/src/main/java/com/andrerinas/openheadunit"
+    def once(source, old, new):
+        if source.count(old) != 1:
+            raise ValueError("Power intro anchor changed: " + old)
+        return source.replace(old, new, 1)
+
+    p = base / "drivebridge/DriveBridgeDeviceMode.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, "    fun autoDismiss(context: Context): Boolean =", '''    fun powerIntro(context: Context): Boolean =
+        context.getSharedPreferences("drivebridge_startup", Context.MODE_PRIVATE)
+            .getBoolean("power_intro", true)
+
+    fun setPowerIntro(context: Context, enabled: Boolean) {
+        context.getSharedPreferences("drivebridge_startup", Context.MODE_PRIVATE)
+            .edit().putBoolean("power_intro", enabled).apply()
+    }
+
+    /** Do not raise a branded activity over a device protected by credentials. */
+    fun shouldPlayPowerIntro(context: Context): Boolean = try {
+        val settings = Settings(context)
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+        powerIntro(context) && CarLauncherManager.isDefaultLauncher(context) &&
+            settings.externalPowerDisconnect && !km.isKeyguardSecure && !km.isDeviceSecure &&
+            !km.isDeviceLocked && settings.loadingScreenMediaType == "video" &&
+            settings.loadingScreenMediaPath.isNotEmpty() &&
+            java.io.File(settings.loadingScreenMediaPath).isFile
+    } catch (_: Exception) { false }
+
+    fun autoDismiss(context: Context): Boolean =''')
+    p.write_text(source, encoding="utf-8")
+
+    p = base / "drivebridge/DriveBridgeSettings.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, '        lateinit var delayValue: TextView\n        delayValue = row(power, "Ritardo standby"', '''        toggle(power, "Animazione al ritorno della corrente", "Riproduce una volta il video già scelto nella schermata di caricamento. Android Auto non aspetta la fine del filmato.", DriveBridgeDeviceMode.powerIntro(host)) {
+            DriveBridgeDeviceMode.setPowerIntro(host, it)
+        }
+        lateinit var delayValue: TextView
+        delayValue = row(power, "Ritardo standby"''')
+    p.write_text(source, encoding="utf-8")
+
+    p = base / "aap/AapService.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, '        val raise = ScreenOnRaisePolicy.decide(\n            Build.VERSION.SDK_INT, ScreenPower.isInteractive(this), keyguard, commManager.isConnected\n        )', '''        val dbPowerIntro = source == "external power back" && !commManager.isConnected &&
+            com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.shouldPlayPowerIntro(this)
+        val raise = if (dbPowerIntro) ScreenOnRaise.HOME else ScreenOnRaisePolicy.decide(
+            Build.VERSION.SDK_INT, ScreenPower.isInteractive(this), keyguard, commManager.isConnected
+        )''')
+    source = once(source, "                putExtra(MainActivity.EXTRA_TURN_SCREEN_ON, true)\n            }\n            ScreenOnRaise.PROJECTION", '''                putExtra(MainActivity.EXTRA_TURN_SCREEN_ON, true)
+                if (dbPowerIntro) putExtra(MainActivity.EXTRA_LAUNCH_SOURCE, MainActivity.LAUNCH_SOURCE_POWER_INTRO)
+            }
+            ScreenOnRaise.PROJECTION''')
+    # A real return owed to an automatic power-off may need to show the intro even when
+    # the system already woke its panel. Never raise it for unrelated charger events.
+    source = once(source, "            ExternalPowerStep.REARM -> {\n                userExitedAA = false", '''            ExternalPowerStep.REARM -> {
+                if (ExternalPowerStep.SCREEN_ON !in plan &&
+                    com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.shouldPlayPowerIntro(this) &&
+                    !commManager.isConnected) {
+                    turnScreenOn("external power back")
+                }
+                userExitedAA = false''')
+    p.write_text(source, encoding="utf-8")
+
+    p = base / "main/MainActivity.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, '        const val LAUNCH_SOURCE_BLUETOOTH = "Bluetooth auto-start"', '''        const val LAUNCH_SOURCE_POWER_INTRO = "DriveBridge power return"
+        @Volatile private var dbPowerIntroActive = false
+        @Volatile private var dbPowerIntroPlayedAt = -1L
+
+        // Transfer only a short-lived, successfully started intro to the projection.
+        // Consume once so a later normal connection still uses the user's loading video.
+        fun consumePowerIntro(): Boolean {
+            val stamp = dbPowerIntroPlayedAt
+            dbPowerIntroPlayedAt = -1L
+            val age = SystemClock.elapsedRealtime() - stamp
+            return stamp >= 0L && age in 0L..45_000L
+        }
+
+        const val LAUNCH_SOURCE_BLUETOOTH = "Bluetooth auto-start"''')
+    source = once(source, '"Boot auto-start", "USB auto-start", "WiFi auto-start", LAUNCH_SOURCE_BLUETOOTH',
+        '"Boot auto-start", "USB auto-start", "WiFi auto-start", LAUNCH_SOURCE_BLUETOOTH, LAUNCH_SOURCE_POWER_INTRO')
+    source = once(source, '        } else if (launchSource == LAUNCH_SOURCE_BLUETOOTH) {',
+        '        } else if (launchSource == LAUNCH_SOURCE_BLUETOOTH || launchSource == LAUNCH_SOURCE_POWER_INTRO) {')
+    source = once(source, "    private fun handleLaunchIntent(intent: Intent?) {\n        if (intent == null) return", '''    private fun handleLaunchIntent(intent: Intent?) {
+        if (intent == null) return
+        if (intent.getStringExtra(EXTRA_LAUNCH_SOURCE) == LAUNCH_SOURCE_POWER_INTRO) {
+            // The service owns the reconnection. This indicator only covers the waiting period.
+            if (!App.provide(this).commManager.isConnected &&
+                com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.shouldPlayPowerIntro(this)) {
+                if (!dbPowerIntroActive) {
+                    dbPowerIntroActive = true
+                    dbPowerIntroPlayedAt = -1L
+                    if (autoConnectInProgress) {
+                        autoConnectMode = ConnectionUiMode.OVERLAY
+                        hideAutoConnectPill()
+                        showAutoConnectUi()
+                    } else {
+                        beginAutoConnect(LAUNCH_SOURCE_POWER_INTRO, ConnectionUiMode.OVERLAY)
+                    }
+                    if (!autoConnectInProgress) dbPowerIntroActive = false
+                }
+            }
+            intent.removeExtra(EXTRA_LAUNCH_SOURCE)
+            return
+        }''')
+    source = once(source, '        if (mediaPath.isEmpty() || mediaType.isEmpty()) {',
+        '''        if (dbPowerIntroActive && dbPowerIntroPlayedAt >= 0L) {
+            // The overlay can return after an Activity stop/recreate. Never replay this intro.
+            defaultContent?.visibility = View.VISIBLE
+            customTextOverlay?.visibility = View.GONE
+            customImage?.visibility = View.GONE
+            customVideo?.visibility = View.GONE
+            overlay?.setBackgroundColor(Color.BLACK)
+            return
+        }
+
+        if (mediaPath.isEmpty() || mediaType.isEmpty()) {''')
+    source = once(source, "                        mp.isLooping = settings.loadingScreenLoopVideo",
+        '''                        mp.isLooping = !dbPowerIntroActive && settings.loadingScreenLoopVideo
+                        if (dbPowerIntroActive) {
+                            dbPowerIntroPlayedAt = SystemClock.elapsedRealtime()
+                            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power intro: playing configured video")
+                        }''')
+    source = once(source, "                    customVideo?.setOnErrorListener { _, _, _ ->", '''                    customVideo?.setOnCompletionListener {
+                        if (dbPowerIntroActive) {
+                            customVideo.visibility = View.GONE
+                            customTextOverlay?.visibility = View.GONE
+                            defaultContent?.visibility = View.VISIBLE
+                            overlay?.setBackgroundColor(Color.BLACK)
+                            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power intro: completed; waiting for projection")
+                        }
+                    }
+                    customVideo?.setOnErrorListener { _, _, _ ->''')
+    source = once(source, "    private fun endAutoConnect(success: Boolean) {\n        autoConnectWatchdog?.cancel()",
+        '''    private fun endAutoConnect(success: Boolean) {
+        if (!success && dbPowerIntroActive) dbPowerIntroPlayedAt = -1L
+        dbPowerIntroActive = false
+        autoConnectWatchdog?.cancel()''')
+    p.write_text(source, encoding="utf-8")
+
+    p = base / "aap/AapProjectionActivity.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, '        val mediaPath = settings.loadingScreenMediaPath\n        val mediaType = settings.loadingScreenMediaType',
+        '''        // The power-return video has already played in Home. Do not start a second
+        // MediaCodec for it during projection bring-up on the old tablet.
+        if (MainActivity.consumePowerIntro()) return
+        val mediaPath = settings.loadingScreenMediaPath
+        val mediaType = settings.loadingScreenMediaType''')
     p.write_text(source, encoding="utf-8")
 
 if __name__ == "__main__":
