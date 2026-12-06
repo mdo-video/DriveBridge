@@ -39,6 +39,15 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Restore Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-drivebridge-gradle-v1-${{ hashFiles('receiver/**/build.gradle*', 'receiver/**/settings.gradle*', 'receiver/gradle/wrapper/gradle-wrapper.properties', 'receiver/gradle/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-drivebridge-gradle-v1-
       - name: Apply DriveBridge identity
         run: python3 tools/drivebridge_prepare.py receiver
       - name: Install Android SDK and native toolchain
@@ -60,7 +69,22 @@ jobs:
           test -x "$SDK_ROOT/cmake/3.22.1/bin/cmake"
       - name: Compile receiver
         working-directory: receiver
-        run: bash gradlew --no-daemon :app:assembleGithubDebug
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG="$RUNNER_TEMP/drivebridge-gradle.log"
+          for attempt in 1 2 3 4; do
+            if bash gradlew --no-daemon :app:assembleGithubDebug 2>&1 | tee "$LOG"; then
+              exit 0
+            fi
+            if ! grep -Eiq 'status code (429|502|503|504)|Too Many Requests|Read timed out|Connection reset' "$LOG"; then
+              exit 1
+            fi
+            if [[ "$attempt" == 4 ]]; then exit 1; fi
+            delay=$((attempt * 45))
+            echo "::warning::Transient dependency download failure; retry $attempt after $delay seconds."
+            sleep "$delay"
+          done
       - name: Sign APK with permanent key
         id: sign
         shell: bash
