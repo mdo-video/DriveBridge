@@ -10,6 +10,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - name: Verify permanent signing secret
+        shell: bash
+        env:
+          SIGNING_SECRET: ${{ secrets.DRIVEBRIDGE_SIGNING }}
+        run: |
+          if [[ -z "$SIGNING_SECRET" ]]; then
+            echo '::error::Missing DRIVEBRIDGE_SIGNING repository Actions secret. Configure it before building.'
+            exit 1
+          fi
+          if [[ "$SIGNING_SECRET" != *:* ]]; then
+            echo '::error::Invalid signing secret format.'
+            exit 1
+          fi
       - name: Checkout build overlay
         uses: actions/checkout@v5
         with:
