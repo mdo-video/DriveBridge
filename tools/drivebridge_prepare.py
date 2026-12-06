@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.11.0-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>15')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.11.1-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>16')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -42,7 +42,6 @@ def prepare(root):
     add_listener_diagnostics(root)
     add_wireless_recovery(root)
     add_device_mode(root)
-    polish_tablet_ui(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -577,7 +576,6 @@ import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -585,7 +583,6 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import com.google.android.material.button.MaterialButton
 import com.andrerinas.openheadunit.BuildConfig
-import com.andrerinas.openheadunit.R
 import com.andrerinas.openheadunit.main.HomePrimaryPolicy
 import com.andrerinas.openheadunit.connection.ConnectionStage
 import com.andrerinas.openheadunit.utils.Settings
@@ -619,17 +616,6 @@ class DriveBridgeHome(
     private val usb: MaterialButton
     private val cancel: MaterialButton
     private val projection: MaterialButton
-    private lateinit var centerContent: LinearLayout
-
-    // Width caps are based on the actual available viewport, not panel resolution.
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val available = (View.MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight).coerceAtLeast(1)
-        getChildAt(0)?.layoutParams?.width = minOf(available, dp(800))
-        if (::centerContent.isInitialized) {
-            centerContent.layoutParams.width = minOf((available - dp(40)).coerceAtLeast(1), dp(480))
-        }
-        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-    }
     private lateinit var troubleshooting: TextView
     private var timedStage: ConnectionStage? = null
     private var lastHint: String = ""
@@ -656,7 +642,7 @@ class DriveBridgeHome(
     private fun action(value: String, primary: Boolean = false, callback: () -> Unit) =
         MaterialButton(context).apply {
             text = value; isAllCaps = false; textSize = 15f
-            minHeight = dp(56); minimumHeight = dp(56)
+            minHeight = dp(52); minimumHeight = dp(52)
             cornerRadius = dp(26)
             backgroundTintList = ColorStateList.valueOf(if (primary) accent else surface)
             setTextColor(if (primary) ink else textMain)
@@ -678,19 +664,16 @@ class DriveBridgeHome(
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(20), dp(16), dp(20), dp(12))
+            setPadding(dp(20), dp(12), dp(20), dp(12))
         }
-        addView(root, LayoutParams(-1, -2, Gravity.CENTER_HORIZONTAL))
+        addView(root, LayoutParams(-1, -2))
         val top = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         top.addView(label("DriveBridge", 22f, textMain, true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL },
             LinearLayout.LayoutParams(0, -2, 1f))
-        status = label("PRONTO", 13f, accent, true).apply {
-            background = shape(surface, 18)
-            setPadding(dp(12), dp(7), dp(12), dp(7))
-        }
+        status = label("PRONTO", 12f, accent, true)
         top.addView(status, LinearLayout.LayoutParams(-2, -2))
         root.addFull(top)
 
@@ -699,20 +682,16 @@ class DriveBridgeHome(
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(12), dp(12), dp(12))
         }
-        centerContent = content
-        root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f).apply { gravity = Gravity.CENTER_HORIZONTAL })
-        val mark = ImageView(context).apply {
-            setImageResource(R.drawable.ic_drivebridge_mark)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            contentDescription = null
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
+        val mark = label("DB", 27f, accent, true).apply {
+            background = shape(Color.rgb(39, 61, 69), 24)
         }
-        content.addView(mark, LinearLayout.LayoutParams(dp(72), dp(72)))
+        content.addView(mark, LinearLayout.LayoutParams(dp(64), dp(64)))
         title = label("In attesa del telefono", 26f, textMain, true)
         content.addFull(title, 14)
         detail = label("Connetti il telefono per avviare Android Auto", 15f, muted)
         content.addFull(detail, 6)
-        network = label("", 14f, muted)
+        network = label("", 13f, muted)
         content.addFull(network, 5)
         troubleshooting = label("", 13f, accent).apply { visibility = View.GONE }
         content.addFull(troubleshooting, 8)
@@ -739,19 +718,10 @@ class DriveBridgeHome(
         root.addView(divider, LinearLayout.LayoutParams(-1, dp(1)))
         val footer = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         val items = listOf("Impostazioni" to onSettings, "Diagnostica" to onDiagnostics, "Aggiornamenti" to onUpdates, "Esci" to onExit)
-        val footerIcons = intArrayOf(R.drawable.ic_db_settings, R.drawable.ic_db_diagnostics, R.drawable.ic_db_update, R.drawable.ic_db_apps)
         items.forEachIndexed { index, item ->
             val button = action(item.first, false, item.second).apply {
-                textSize = 14f; minWidth = 0; minimumWidth = 0
-                minHeight = dp(64); minimumHeight = dp(64)
-                setPadding(dp(3), dp(6), dp(3), dp(6))
-                setIconResource(footerIcons[index])
-                iconGravity = MaterialButton.ICON_GRAVITY_TEXT_TOP
-                iconSize = dp(24)
-                iconPadding = dp(5)
-                iconTint = ColorStateList.valueOf(accent)
-                maxLines = 2
-                gravity = Gravity.CENTER
+                textSize = 12f; minWidth = 0; minimumWidth = 0
+                setPadding(dp(4), 0, dp(4), 0)
                 strokeWidth = 0
                 backgroundTintList = ColorStateList.valueOf(bg)
                 setTextColor(muted)
@@ -759,7 +729,7 @@ class DriveBridgeHome(
             footer.addView(button, LinearLayout.LayoutParams(0, -2, 1f).apply { if (index < items.lastIndex) marginEnd = dp(2) })
         }
         root.addFull(footer, 4)
-        root.addFull(label("v" + BuildConfig.VERSION_NAME, 12f, muted), 4)
+        root.addFull(label("v" + BuildConfig.VERSION_NAME, 11f, muted), 2)
     }
 
     fun render(decision: HomePrimaryPolicy.Decision, settings: Settings, countdown: Int?, networkLine: String?, waitingHotspot: Boolean) {
@@ -984,11 +954,6 @@ class DriveBridgeSettings(
     private val muted = Color.rgb(170, 184, 192)
     private val accent = Color.rgb(169, 214, 225)
     private val panel: LinearLayout
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val width = (View.MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight).coerceAtLeast(1)
-        getChildAt(0)?.layoutParams?.width = minOf(width, dp(720))
-        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-    }
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
     private fun rounded(color: Int, radius: Int) = GradientDrawable().apply {
         setColor(color); cornerRadius = dp(radius).toFloat()
@@ -1166,7 +1131,7 @@ class DriveBridgeSettings(
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(24), dp(24), dp(24))
         }
-        addView(panel, LayoutParams(-1, -2, Gravity.CENTER_HORIZONTAL))
+        addView(panel, LayoutParams(-1, -2))
         val header = LinearLayout(host).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1671,46 +1636,6 @@ def add_device_mode(root):
         raise ValueError("Device home render anchor changed")
     source = source.replace(anchor, '        deviceAction?.text = if (settings.isCarLauncherActive) "App" else "Esci"\n' + anchor, 1)
     home.write_text(source, encoding="utf-8")
-
-
-
-def polish_tablet_ui(root):
-    res = root / "app/src/main/res"
-    icons = {
-        "ic_db_settings": "M12,8a4,4 0,1 0,0 8a4,4 0,1 0,0 -8M10,2h4l0.7,2.7 2,1.1 2.7,-0.8 2,3.5 -2,2v2.9l2,2 -2,3.5 -2.7,-0.8 -2,1.1L14,22h-4l-0.7,-2.8 -2,-1.1 -2.7,0.8 -2,-3.5 2,-2v-2.9l-2,-2 2,-3.5 2.7,0.8 2,-1.1z",
-        "ic_db_diagnostics": "M3,12h4l3,-7 4,14 3,-7h4",
-        "ic_db_update": "M12,3v12M7,10l5,5 5,-5M4,16v4h16v-4",
-        "ic_db_apps": "M3,3h7v7H3zM14,3h7v7h-7zM3,14h7v7H3zM14,14h7v7h-7z",
-    }
-    for name, path in icons.items():
-        (res / "drawable" / (name + ".xml")).write_text(
-            '<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">'
-            '<path android:fillColor="#00000000" android:strokeColor="#FFA9D6E1" android:strokeWidth="1.7" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="' + path + '"/></vector>', encoding="utf-8")
-    (res / "drawable/ic_drivebridge_mark.xml").write_text(
-        '<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">'
-        '<path android:fillColor="#17272E" android:pathData="M24,4h60Q104,4 104,24v60Q104,104 84,104H24Q4,104 4,84V24Q4,4 24,4z"/>'
-        '<path android:fillColor="#A9D6E1" android:pathData="M20,30h22c17,0 27,9 27,24s-10,24 -27,24h-22zM32,41v26h10c9,0 15,-4 15,-13s-6,-13 -15,-13z" android:fillType="evenOdd"/>'
-        '<path android:strokeColor="#95D8B3" android:strokeWidth="5" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M71,39 Q87,54 71,69 M80,29 Q101,54 80,79"/>'
-        '</vector>', encoding="utf-8")
-    layout = res / "layout/activity_main.xml"
-    source = layout.read_text(encoding="utf-8")
-    start = source.index('android:id="@+id/splash_overlay"')
-    before, splash = source[:start], source[start:]
-    for old, new in (('@drawable/splash_logo', '@drawable/ic_drivebridge_mark'),
-                     ('android:text="OPEN"', 'android:text="DriveBridge"'),
-                     ('android:text="Headunit"', 'android:text="Android Auto"'),
-                     ('android:layout_width="160dp"', 'android:layout_width="112dp"'),
-                     ('android:layout_height="160dp"', 'android:layout_height="112dp"'),
-                     ('android:textAllCaps="true"', 'android:textAllCaps="false"'),
-                     ('android:textColor="@color/splash_text_revived"', 'android:textColor="#A9D6E1"')):
-        if splash.count(old) != 1:
-            raise ValueError("Splash anchor changed: " + old)
-        splash = splash.replace(old, new, 1)
-    splash = splash.replace('android:layout_marginTop="-4dp"', 'android:layout_marginTop="4dp"', 1)
-    # Smaller subtitle only; leave the primary title in place.
-    subtitle = splash.index('android:text="Android Auto"')
-    splash = splash[:subtitle] + splash[subtitle:].replace('android:textSize="35sp"', 'android:textSize="16sp"', 1)
-    layout.write_text(before + splash, encoding="utf-8")
 
 
 if __name__ == "__main__":
