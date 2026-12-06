@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.3.0-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>5')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.4.0-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>6')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -35,6 +35,7 @@ def prepare(root):
     add_diagnostics(root)
     add_ota(root)
     add_connection_profile(root)
+    add_new_home(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -89,7 +90,7 @@ object DriveBridgeDiagnostics {
 
     private fun report(ctx: Context): String = buildString {
         val settings = Settings(ctx)
-        appendLine("DriveBridge 0.3 — Wireless diagnostics")
+        appendLine("DriveBridge 0.4 — Wireless diagnostics")
         appendLine("Android " + Build.VERSION.RELEASE + " / API " + Build.VERSION.SDK_INT)
         appendLine("Wi-Fi: " + status { (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.isWifiEnabled })
         appendLine("Wi-Fi Direct: " + status { ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT) })
@@ -461,6 +462,323 @@ def add_connection_profile(root):
                     // Recording a preference must never break a working projection.
                 }''', 1)
     comm.write_text(source, encoding="utf-8")
+
+NEW_HOME = r"""package com.andrerinas.openheadunit.drivebridge
+
+import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
+import com.google.android.material.button.MaterialButton
+import com.andrerinas.openheadunit.BuildConfig
+import com.andrerinas.openheadunit.main.HomePrimaryPolicy
+import com.andrerinas.openheadunit.connection.ConnectionStage
+import com.andrerinas.openheadunit.utils.Settings
+import com.andrerinas.openheadunit.connection.wifi.modes.nativeaa.NativeStrategy
+
+/** Dedicated tablet home. All transport operations are delegated to the existing receiver. */
+class DriveBridgeHome(
+    context: Context,
+    onWifi: () -> Unit,
+    onUsb: () -> Unit,
+    onCancel: () -> Unit,
+    onProjection: () -> Unit,
+    onSettings: () -> Unit,
+    onDiagnostics: () -> Unit,
+    onUpdates: () -> Unit,
+    onExit: () -> Unit
+) : ScrollView(context) {
+    private val bg = Color.rgb(17, 21, 24)
+    private val surface = Color.rgb(29, 35, 40)
+    private val textMain = Color.rgb(232, 238, 241)
+    private val muted = Color.rgb(170, 184, 192)
+    private val accent = Color.rgb(169, 214, 225)
+    private val green = Color.rgb(149, 216, 179)
+    private val ink = Color.rgb(23, 49, 57)
+    private val title: TextView
+    private val detail: TextView
+    private val network: TextView
+    private val status: TextView
+    private val progress: ProgressBar
+    private val wifi: MaterialButton
+    private val usb: MaterialButton
+    private val cancel: MaterialButton
+    private val projection: MaterialButton
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
+    private fun shape(color: Int, radius: Int): GradientDrawable = GradientDrawable().apply {
+        setColor(color); cornerRadius = dp(radius).toFloat()
+    }
+    private fun label(value: String, size: Float, color: Int, bold: Boolean = false) =
+        TextView(context).apply {
+            text = value; textSize = size; setTextColor(color)
+            if (bold) setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            gravity = Gravity.CENTER
+        }
+    private fun action(value: String, primary: Boolean = false, callback: () -> Unit) =
+        MaterialButton(context).apply {
+            text = value; isAllCaps = false; textSize = 15f
+            minHeight = dp(52); minimumHeight = dp(52)
+            cornerRadius = dp(26)
+            backgroundTintList = ColorStateList.valueOf(if (primary) accent else surface)
+            setTextColor(if (primary) ink else textMain)
+            if (!primary) {
+                strokeColor = ColorStateList.valueOf(Color.rgb(65, 79, 87))
+                strokeWidth = dp(1)
+            }
+            setOnClickListener { callback() }
+        }
+    private fun LinearLayout.addFull(view: View, top: Int = 0) {
+        addView(view, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) })
+    }
+
+    init {
+        isFillViewport = true
+        isVerticalScrollBarEnabled = false
+        setBackgroundColor(bg)
+        isClickable = true
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+        }
+        addView(root, LayoutParams(-1, -2))
+        val top = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        top.addView(label("DriveBridge", 22f, textMain, true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL },
+            LinearLayout.LayoutParams(0, -2, 1f))
+        status = label("PRONTO", 12f, accent, true)
+        top.addView(status, LinearLayout.LayoutParams(-2, -2))
+        root.addFull(top)
+
+        val content = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
+        val mark = label("DB", 27f, accent, true).apply {
+            background = shape(Color.rgb(39, 61, 69), 24)
+        }
+        content.addView(mark, LinearLayout.LayoutParams(dp(64), dp(64)))
+        title = label("In attesa del telefono", 26f, textMain, true)
+        content.addFull(title, 14)
+        detail = label("Connetti il telefono per avviare Android Auto", 15f, muted)
+        content.addFull(detail, 6)
+        network = label("", 13f, muted)
+        content.addFull(network, 5)
+        progress = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            indeterminateTintList = ColorStateList.valueOf(accent)
+            visibility = View.GONE
+        }
+        content.addView(progress, LinearLayout.LayoutParams(dp(200), dp(4)).apply { topMargin = dp(12) })
+        val controls = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+        }
+        wifi = action("Connetti wireless", true, onWifi)
+        usb = action("USB", false, onUsb)
+        controls.addView(wifi, LinearLayout.LayoutParams(0, -2, 1.65f).apply { marginEnd = dp(8) })
+        controls.addView(usb, LinearLayout.LayoutParams(0, -2, 1f))
+        content.addView(controls, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18); width = -1 })
+        cancel = action("Annulla tentativo", false, onCancel).apply { visibility = View.GONE }
+        projection = action("Torna ad Android Auto", true, onProjection).apply { visibility = View.GONE }
+        content.addFull(cancel, 4)
+        content.addFull(projection, 4)
+
+        val divider = View(context).apply { setBackgroundColor(Color.rgb(49, 60, 67)) }
+        root.addView(divider, LinearLayout.LayoutParams(-1, dp(1)))
+        val footer = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        val items = listOf("Impostazioni" to onSettings, "Diagnostica" to onDiagnostics, "Aggiornamenti" to onUpdates, "Esci" to onExit)
+        items.forEachIndexed { index, item ->
+            val button = action(item.first, false, item.second).apply {
+                textSize = 12f; minWidth = 0; minimumWidth = 0
+                setPadding(dp(4), 0, dp(4), 0)
+                strokeWidth = 0
+                backgroundTintList = ColorStateList.valueOf(bg)
+                setTextColor(muted)
+            }
+            footer.addView(button, LinearLayout.LayoutParams(0, -2, 1f).apply { if (index < items.lastIndex) marginEnd = dp(2) })
+        }
+        root.addFull(footer, 4)
+        root.addFull(label("v" + BuildConfig.VERSION_NAME, 11f, muted), 2)
+    }
+
+    fun render(decision: HomePrimaryPolicy.Decision, settings: Settings, countdown: Int?, networkLine: String?, waitingHotspot: Boolean) {
+        val active = decision.status == HomePrimaryPolicy.Status.ACTIVE_SESSION
+        val busy = decision.status == HomePrimaryPolicy.Status.CONNECTING ||
+            decision.status == HomePrimaryPolicy.Status.RECONNECTING ||
+            decision.status == HomePrimaryPolicy.Status.SEARCHING || waitingHotspot
+        val waiting = decision.status == HomePrimaryPolicy.Status.WAITING
+        status.text = when { active -> "CONNESSO"; busy -> "CONNESSIONE"; else -> "PRONTO" }
+        status.setTextColor(if (active) green else accent)
+        title.text = when {
+            active -> "Android Auto connesso"
+            waitingHotspot -> "In attesa della rete"
+            decision.status == HomePrimaryPolicy.Status.RECONNECTING -> "Connessione automatica"
+            busy -> "Connessione in corso"
+            decision.status == HomePrimaryPolicy.Status.PHONE_DETECTED -> "Telefono rilevato"
+            else -> "In attesa del telefono"
+        }
+        detail.text = when {
+            active -> if (decision.primary == HomePrimaryPolicy.Connection.USB) "Connessione USB attiva" else "Connessione wireless attiva"
+            decision.status == HomePrimaryPolicy.Status.RECONNECTING -> "Riconnessione tra " + (countdown ?: 0) + " s"
+            decision.stage != null -> context.getString(decision.stage.label)
+            waitingHotspot -> "Attiva l’hotspot del telefono"
+            busy -> "Ricerca del dispositivo"
+            else -> "Connetti il telefono per avviare Android Auto"
+        }
+        network.text = if (settings.showsWifi()) {
+            val mode = if (settings.nativeApStrategy == NativeStrategy.HOTSPOT) "Hotspot" else "Wi-Fi Direct"
+            "Wireless · " + (networkLine ?: mode)
+        } else "USB"
+        progress.visibility = if (busy) View.VISIBLE else View.GONE
+        wifi.visibility = if (!active && settings.showsWifi()) View.VISIBLE else View.GONE
+        usb.visibility = if (!active && settings.showsUsb()) View.VISIBLE else View.GONE
+        wifi.isEnabled = !busy
+        usb.isEnabled = !busy
+        cancel.visibility = if (!active && (busy || waiting)) View.VISIBLE else View.GONE
+        projection.visibility = if (active) View.VISIBLE else View.GONE
+    }
+}
+"""
+HOME_UPDATES = r"""package com.andrerinas.openheadunit.drivebridge
+
+import android.content.Context
+import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.lifecycleScope
+import com.andrerinas.openheadunit.utils.UpdateChecker
+import com.andrerinas.openheadunit.utils.DriveBridgeUpdater
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
+
+object HomeUpdates {
+    fun check(context: Context, owner: LifecycleOwner) {
+        val checking = AlertDialog.Builder(context).setTitle("Aggiornamenti")
+            .setMessage("Controllo nuove versioni…").setCancelable(false).create()
+        checking.show()
+        owner.lifecycleScope.launch {
+            try {
+                val info = UpdateChecker.check(context).getOrThrow()
+                checking.dismiss()
+                if (!info.isUpdateAvailable || info.apkUrl == null) {
+                    AlertDialog.Builder(context).setTitle("DriveBridge")
+                        .setMessage("Versione installata: " + info.currentVersionName + "\nNessun aggiornamento disponibile.")
+                        .setPositiveButton("OK", null).show()
+                    return@launch
+                }
+                val url = info.apkUrl ?: return@launch
+                AlertDialog.Builder(context).setTitle("Aggiornamento disponibile")
+                    .setMessage("DriveBridge " + info.latestVersionName)
+                    .setNegativeButton("Annulla", null)
+                    .setPositiveButton("Scarica e installa") { _, _ ->
+                        if (!DriveBridgeUpdater.permissionGranted(context)) {
+                            AlertDialog.Builder(context).setTitle("Autorizzazione necessaria")
+                                .setMessage("Consenti l’installazione da DriveBridge, poi ripeti il controllo.")
+                                .setNegativeButton("Annulla", null)
+                                .setPositiveButton("Impostazioni") { _, _ -> DriveBridgeUpdater.requestPermission(context) }.show()
+                        } else {
+                            val download = AlertDialog.Builder(context).setTitle("Aggiornamento")
+                                .setMessage("Download e verifica della firma…").setCancelable(false).create()
+                            download.show()
+                            owner.lifecycleScope.launch {
+                                try {
+                                    val apk = DriveBridgeUpdater.download(context, url)
+                                    DriveBridgeUpdater.install(context, apk)
+                                } catch (e: CancellationException) { throw e }
+                                catch (e: Exception) {
+                                    AlertDialog.Builder(context).setTitle("Aggiornamento non riuscito")
+                                        .setMessage(e.message ?: "Errore").setPositiveButton("OK", null).show()
+                                } finally { download.dismiss() }
+                            }
+                        }
+                    }.show()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                checking.dismiss()
+                AlertDialog.Builder(context).setTitle("Controllo non riuscito")
+                    .setMessage(e.message ?: "Errore").setPositiveButton("OK", null).show()
+            } finally { checking.dismiss() }
+        }
+    }
+}
+"""
+
+def add_new_home(root):
+    base = root / "app/src/main/java/com/andrerinas/openheadunit"
+    dest = base / "drivebridge"
+    dest.mkdir(exist_ok=True)
+    (dest / "DriveBridgeHome.kt").write_text(NEW_HOME, encoding="utf-8")
+    (dest / "HomeUpdates.kt").write_text(HOME_UPDATES, encoding="utf-8")
+    home = base / "main/HomeFragment.kt"
+    source = home.read_text(encoding="utf-8")
+    anchor = "    private val commManager get() = App.provide(requireContext()).commManager"
+    if source.count(anchor) != 1:
+        raise ValueError("Home field anchor changed")
+    source = source.replace(anchor, anchor + '''
+    private var driveBridgeHome: com.andrerinas.openheadunit.drivebridge.DriveBridgeHome? = null
+''', 1)
+    anchor = "        setupListeners()\n"
+    if source.count(anchor) != 1:
+        raise ValueError("Home listener anchor changed")
+    source = source.replace(anchor, anchor + '''
+        // Retain the old layout as an invisible compatibility bridge while the UI is migrated.
+        container.getChildAt(0)?.apply {
+            visibility = View.INVISIBLE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        val freshHome = com.andrerinas.openheadunit.drivebridge.DriveBridgeHome(
+            container.context,
+            onWifi = { onWifiClicked() },
+            onUsb = { onUsbClicked() },
+            onCancel = { onPrimaryCancelClicked() },
+            onProjection = { openProjection() },
+            onSettings = { startActivity(Intent(requireContext(), SettingsActivity::class.java)) },
+            onDiagnostics = { com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.show(requireContext()) },
+            onUpdates = { com.andrerinas.openheadunit.drivebridge.HomeUpdates.check(requireContext(), viewLifecycleOwner) },
+            onExit = { exitApp() }
+        )
+        driveBridgeHome = freshHome
+        container.addView(freshHome, FrameLayout.LayoutParams(-1, -1))
+''', 1)
+    anchor = "        renderedHotspotWait = waiting\n"
+    if source.count(anchor) != 1:
+        raise ValueError("Home rendering anchor changed")
+    source = source.replace(anchor, anchor + '''
+        driveBridgeHome?.render(decision, appSettings, reconnectSecondsLeft,
+            ConnectionStageTracker.network.value?.let { networkText(it) }, waiting)
+        driveBridgeHome?.bringToFront()
+''', 1)
+    anchor = "        super.onDestroyView()\n"
+    if source.count(anchor) != 1:
+        raise ValueError("Home lifecycle anchor changed")
+    source = source.replace(anchor, anchor + "        driveBridgeHome = null\n", 1)
+    home.write_text(source, encoding="utf-8")
+    res = root / "app/src/main/res"
+    icon = res / "drawable/ic_drivebridge_app.xml"
+    icon.write_text("""<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#17272E" android:pathData="M0,0h108v108h-108z"/>
+    <path android:fillColor="#A9D6E1" android:pathData="M22,30h22c17,0 27,9 27,24s-10,24 -27,24h-22zM34,41v26h10c9,0 15,-4 15,-13s-6,-13 -15,-13z" android:fillType="evenOdd"/>
+    <path android:strokeColor="#95D8B3" android:strokeWidth="6" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M71,39 Q87,54 71,69 M81,29 Q108,54 81,79"/>
+</vector>""", encoding="utf-8")
+    manifest = root / "app/src/main/AndroidManifest.xml"
+    source = manifest.read_text(encoding="utf-8")
+    anchor = 'android:icon="@mipmap/ic_launcher"'
+    if anchor not in source:
+        raise ValueError("Launcher icon anchor changed")
+    source = source.replace(anchor, 'android:icon="@drawable/ic_drivebridge_app"')
+    manifest.write_text(source, encoding="utf-8")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
