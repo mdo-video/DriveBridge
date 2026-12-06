@@ -283,7 +283,7 @@ object DriveBridgeUpdater {
             url.path.endsWith(".apk")) { "URL aggiornamento non valido" }
         val dir = File(ctx.cacheDir, "drivebridge_updates").apply { mkdirs() }
         val apk = File(dir, "DriveBridge-update.apk")
-        val tmp = File(dir, "download.part")
+        val tmp = File(dir, "download.part.apk")
         tmp.delete()
         val conn = url.openConnection() as HttpsURLConnection
         conn.connectTimeout = 15000
