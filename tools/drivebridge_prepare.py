@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.16.0-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>23')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.16.1-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>24')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -2559,90 +2559,224 @@ def add_timed_power_sequence(root):
     (base / "drivebridge/DriveBridgePowerIntroActivity.kt").write_text(r'''package com.andrerinas.openheadunit.drivebridge
 
 import android.app.Activity
+import android.app.KeyguardManager
+import android.content.Context
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.view.Gravity
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
-import android.widget.VideoView
 import com.andrerinas.openheadunit.aap.AapService
 import com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics
 import com.andrerinas.openheadunit.main.MainActivity
 import com.andrerinas.openheadunit.utils.Settings
 import java.lang.ref.WeakReference
 
+/** The clip is composed inside our window rather than in a separate SurfaceView layer. */
 class DriveBridgePowerIntroActivity : Activity() {
-    private var video: VideoView? = null
+    private var texture: TextureView? = null
+    private var output: Surface? = null
+    private var player: MediaPlayer? = null
     private var signalled = false
     private var token = -1L
+    private var resumed = false
+    private var prepared = false
+    private var started = false
+    private var frameReported = false
+    private var dismissAttempts = 0
+
+    private fun active(): Boolean =
+        AapService.instance?.dbPowerSequenceActive(token) == true && !isFinishing && !isDestroyed
+
+    private fun keyguard(): KeyguardManager =
+        getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+
+    private fun logState(event: String) {
+        val km = keyguard()
+        DriveBridgeDiagnostics.record("Timed intro: $event focus=" + hasWindowFocus() +
+            " resumed=$resumed locked=" + km.isKeyguardLocked +
+            " secure=" + km.isDeviceSecure)
+    }
 
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         token = intent.getLongExtra("sequence_token", -1L)
-        if (AapService.instance?.dbPowerSequenceActive(token) != true ||
-            !DriveBridgeDeviceMode.shouldPlayPowerIntro(this)) {
+        if (!active() || !DriveBridgeDeviceMode.shouldPlayPowerIntro(this)) {
             signalEnd()
             finish()
             return
         }
         current = WeakReference(this)
+        // Eligibility has already excluded all credential-protected keyguards.
         window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+            WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD or
             WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
             WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
             WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        window.setBackgroundDrawableResource(android.R.color.black)
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
             View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
             View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
             View.SYSTEM_UI_FLAG_LAYOUT_STABLE
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        val player = VideoView(this)
-        video = player
-        root.addView(player, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
-        setContentView(root)
-        player.setOnPreparedListener { mp ->
-            if (AapService.instance?.dbPowerSequenceActive(token) != true) {
-                finish()
-                return@setOnPreparedListener
+        val view = TextureView(this).apply { isOpaque = true }
+        texture = view
+        view.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                if (!active() || signalled) return
+                preparePlayer(st)
             }
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                fitVideo()
+            }
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                if (started && !frameReported) {
+                    frameReported = true
+                    MainActivity.markTimedPowerIntro()
+                    logState("texture received first frame")
+                }
+            }
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                logState("texture destroyed")
+                releasePlayer()
+                return true
+            }
+        }
+        root.addView(view, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        setContentView(root)
+        logState("activity created")
+    }
+
+    private fun preparePlayer(st: SurfaceTexture) {
+        releasePlayer()
+        try {
+            val surface = Surface(st)
+            output = surface
+            val mp = MediaPlayer()
+            player = mp
+            mp.setSurface(surface)
+            mp.setDataSource(Settings(this).loadingScreenMediaPath)
             mp.isLooping = false
             mp.setVolume(0f, 0f)
-            DriveBridgeDiagnostics.record("Timed intro: prepared duration=" + mp.duration + "ms")
-        }
-        player.setOnInfoListener { _, what, _ ->
-            if (what == android.media.MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
-                MainActivity.markTimedPowerIntro()
-                DriveBridgeDiagnostics.record("Timed intro: first visible video frame")
+            mp.setOnPreparedListener {
+                if (!active() || player !== it) return@setOnPreparedListener
+                prepared = true
+                DriveBridgeDiagnostics.record("Timed intro: prepared duration=" + it.duration + "ms")
+                fitVideo()
+                startIfReady()
             }
-            false
-        }
-        player.setOnCompletionListener {
-            MainActivity.markTimedPowerIntro()
-            DriveBridgeDiagnostics.record("Timed intro: video completed")
+            mp.setOnVideoSizeChangedListener { _, _, _ -> fitVideo() }
+            mp.setOnCompletionListener {
+                if (player === it) {
+                    MainActivity.markTimedPowerIntro()
+                    logState("video completed")
+                    signalEnd()
+                }
+            }
+            mp.setOnErrorListener { _, what, extra ->
+                DriveBridgeDiagnostics.record("Timed intro: player error $what/$extra")
+                signalEnd()
+                true
+            }
+            mp.prepareAsync()
+        } catch (e: Exception) {
+            DriveBridgeDiagnostics.record("Timed intro: prepare failed " + e.javaClass.simpleName)
             signalEnd()
         }
-        player.setOnErrorListener { _, _, _ ->
-            DriveBridgeDiagnostics.record("Timed intro: video error")
-            signalEnd()
-            true
-        }
+    }
+
+    private fun fitVideo() {
+        val view = texture ?: return
+        val mp = player ?: return
+        if (!prepared) return
+        val w = view.width.toFloat()
+        val h = view.height.toFloat()
+        val vw = mp.videoWidth.toFloat()
+        val vh = mp.videoHeight.toFloat()
+        if (w <= 0f || h <= 0f || vw <= 0f || vh <= 0f) return
+        val scale = minOf(w / vw, h / vh)
+        val matrix = Matrix()
+        matrix.setScale(vw * scale / w, vh * scale / h, w / 2f, h / 2f)
+        view.setTransform(matrix)
+    }
+
+    private fun startIfReady() {
+        if (!active() || !resumed || !prepared || started || signalled) return
         try {
-            player.setVideoPath(Settings(this).loadingScreenMediaPath)
-            player.start()
-        } catch (_: Exception) { signalEnd() }
-        DriveBridgeDiagnostics.record("Timed intro: activity created")
+            player?.start() ?: return
+            started = true
+            logState("playback started")
+        } catch (e: Exception) {
+            DriveBridgeDiagnostics.record("Timed intro: start failed " + e.javaClass.simpleName)
+            signalEnd()
+        }
+    }
+
+    // Request dismissal only of a non-secure swipe lock, after the window is attached.
+    private fun requestSwipeDismiss() {
+        if (!active() || !resumed || dismissAttempts >= 2) return
+        val km = keyguard()
+        if (!km.isKeyguardLocked || km.isKeyguardSecure || km.isDeviceSecure || km.isDeviceLocked) return
+        dismissAttempts++
+        try {
+            km.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
+                override fun onDismissSucceeded() { logState("swipe dismissed") }
+                override fun onDismissCancelled() { logState("swipe dismissal cancelled") }
+                override fun onDismissError() {
+                    logState("swipe dismissal refused")
+                    if (dismissAttempts < 2) window.decorView.postDelayed({ requestSwipeDismiss() }, 350L)
+                }
+            })
+        } catch (e: Exception) {
+            DriveBridgeDiagnostics.record("Timed intro: dismiss failed " + e.javaClass.simpleName)
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        if (AapService.instance?.dbPowerSequenceActive(token) != true) finish()
+        resumed = true
+        if (!active()) { finish(); return }
+        logState("resumed")
+        window.decorView.post { requestSwipeDismiss() }
+        startIfReady()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (token >= 0L) logState("window focus changed")
+        if (hasFocus) {
+            requestSwipeDismiss()
+            startIfReady()
+        }
+    }
+
+    override fun onPause() {
+        resumed = false
+        if (token >= 0L) logState("paused")
+        super.onPause()
     }
 
     private fun signalEnd() {
         if (signalled) return
         signalled = true
         AapService.instance?.dbPowerSequenceVideoEnded(token)
+    }
+
+    private fun releasePlayer() {
+        val mp = player
+        player = null
+        prepared = false
+        started = false
+        try { mp?.release() } catch (_: Exception) {}
+        try { output?.release() } catch (_: Exception) {}
+        output = null
     }
 
     @Suppress("DEPRECATION")
@@ -2652,9 +2786,10 @@ class DriveBridgePowerIntroActivity : Activity() {
     }
 
     override fun onDestroy() {
-        try { video?.stopPlayback() } catch (_: Exception) {}
-        video = null
+        releasePlayer()
+        texture = null
         if (current?.get() === this) current = null
+        logState("destroyed")
         signalEnd()
         super.onDestroy()
     }
@@ -2745,6 +2880,9 @@ class DriveBridgePowerIntroActivity : Activity() {
                     delay(100L)
                 }
                 if (dbPowerSequenceActive(token)) {
+                    if (!dbSequenceVideoDone) {
+                        com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Timed intro: safety timeout, no completion")
+                    }
                     // Clear the job before finishing so it cannot cancel itself.
                     dbSequenceJob = null
                     dbFinishTimedSequence(true)
