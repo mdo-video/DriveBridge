@@ -74,7 +74,7 @@ jobs:
           set -euo pipefail
           LOG="$RUNNER_TEMP/drivebridge-gradle.log"
           for attempt in 1 2 3 4; do
-            if bash gradlew --no-daemon :app:assembleGithubDebug 2>&1 | tee "$LOG"; then
+            if bash gradlew --no-daemon :app:assembleGithubRelease 2>&1 | tee "$LOG"; then
               exit 0
             fi
             if ! grep -Eiq 'status code (429|502|503|504)|Too Many Requests|Read timed out|Connection reset' "$LOG"; then
@@ -104,7 +104,7 @@ jobs:
           echo "::add-mask::$KS_PASS"
           printf '%s' "${SIGNING_SECRET#*:}" | base64 --decode > "$KS"
           unset SIGNING_SECRET
-          APK="$(find receiver/app/build/outputs/apk/github/debug -name '*.apk' -print -quit)"
+          APK="$(find receiver/app/build/outputs/apk/github/release -name '*.apk' -print -quit)"
           test -f "$APK"
           VERSION="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' receiver/app/build.gradle.kts | head -1)"
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+[0-9]+)?$ ]]
@@ -115,6 +115,43 @@ jobs:
           "$APK_SIGNER" verify --verbose --print-certs "dist/DriveBridge_$VERSION.apk"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Measure APK and verify compatibility
+        if: steps.sign.outputs.ready == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.sign.outputs.version }}
+        run: |
+          set -euo pipefail
+          APK="dist/DriveBridge_$VERSION.apk"
+          AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt -print | sort -V | tail -1)"
+          "$AAPT" dump badging "$APK" > "$RUNNER_TEMP/drivebridge-badging.txt"
+          grep -q "package: name='it.mdovideo.drivebridge'" "$RUNNER_TEMP/drivebridge-badging.txt"
+          grep -q "^sdkVersion:'26'" "$RUNNER_TEMP/drivebridge-badging.txt"
+          grep -E '^native-code:' "$RUNNER_TEMP/drivebridge-badging.txt"
+          OLD="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v0.6.0-alpha01" --jq '.assets[] | select(.name == "DriveBridge_0.6.0-alpha01.apk") | .size' 2>/dev/null || true)"
+          python3 - "$APK" "$OLD" "$RUNNER_TEMP/drivebridge-badging.txt" <<'PY'
+          import sys, pathlib, zipfile, collections
+          apk = pathlib.Path(sys.argv[1])
+          old = int(sys.argv[2]) if sys.argv[2].isdigit() else None
+          size = apk.stat().st_size
+          groups = collections.Counter()
+          with zipfile.ZipFile(apk) as z:
+              for item in z.infolist():
+                  group = 'DEX' if item.filename.endswith('.dex') else item.filename.split('/')[0] if '/' in item.filename else 'Other'
+                  groups[group] += item.compress_size
+          lines = ['# DriveBridge APK size report', '', f'APK: {size:,} bytes ({size/1048576:.2f} MiB)']
+          if old:
+              lines += [f'Baseline 0.6: {old:,} bytes ({old/1048576:.2f} MiB)', f'Change: {(size-old)/old*100:+.2f}%']
+          else:
+              lines.append('Baseline size not available.')
+          lines += ['', '## Compressed ZIP entries', ''] + [f'- {name}: {n/1048576:.2f} MiB' for name,n in groups.most_common()]
+          lines += ['', '## Compatibility', ''] + [line for line in pathlib.Path(sys.argv[3]).read_text().splitlines() if line.startswith(('package:', 'sdkVersion:', 'targetSdkVersion:', 'native-code:'))]
+          report = '\n'.join(lines) + '\n'
+          pathlib.Path('dist/DriveBridge-size-report.md').write_text(report)
+          print(report)
+          PY
+          cat dist/DriveBridge-size-report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Archive corresponding modified source
         if: steps.sign.outputs.ready == 'true'
         shell: bash
@@ -133,7 +170,7 @@ jobs:
             echo "Release already exists; not overwriting signed version."
             exit 0
           fi
-          gh release create "$TAG" "dist/DriveBridge_$VERSION.apk" dist/DriveBridge-source.tar.gz --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "DriveBridge $VERSION" --notes "Experimental Android Auto receiver. Signed with the permanent DriveBridge key. Corresponding modified source attached. Test while parked." --prerelease
+          gh release create "$TAG" "dist/DriveBridge_$VERSION.apk" dist/DriveBridge-source.tar.gz dist/DriveBridge-size-report.md --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "DriveBridge $VERSION" --notes "Experimental Android Auto receiver. Signed with the permanent DriveBridge key. Corresponding modified source attached. Test while parked." --prerelease
       - name: Upload signed artifacts
         if: steps.sign.outputs.ready == 'true'
         uses: actions/upload-artifact@v4
