@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.14.0-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>19')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.14.1-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>20')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -46,6 +46,7 @@ def prepare(root):
     add_video_telemetry(root)
     add_dedicated_startup(root)
     add_power_return_intro(root)
+    improve_power_intro_trigger(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -2120,6 +2121,125 @@ def add_power_return_intro(root):
         if (MainActivity.consumePowerIntro()) return
         val mediaPath = settings.loadingScreenMediaPath
         val mediaType = settings.loadingScreenMediaType''')
+    p.write_text(source, encoding="utf-8")
+
+
+def improve_power_intro_trigger(root):
+    base = root / "app/src/main/java/com/andrerinas/openheadunit"
+    def once(source, old, new):
+        if source.count(old) != 1:
+            raise ValueError("Power intro recovery anchor changed: " + old)
+        return source.replace(old, new, 1)
+
+    p = base / "drivebridge/DriveBridgeDeviceMode.kt"
+    source = p.read_text(encoding="utf-8")
+    start = source.index("    fun shouldPlayPowerIntro(context: Context): Boolean = try {")
+    end = source.index("    fun autoDismiss(", start)
+    source = source[:start] + '''    fun powerIntroBlocker(context: Context): String? = try {
+        val settings = Settings(context)
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+        when {
+            !powerIntro(context) -> "option off"
+            !settings.externalPowerDisconnect -> "car power mode off"
+            !settings.enableCarLauncher && !CarLauncherManager.isDefaultLauncher(context) -> "dedicated mode off"
+            km.isKeyguardSecure || km.isDeviceSecure || km.isDeviceLocked -> "secure lock or authentication required"
+            settings.loadingScreenMediaType != "video" -> "no custom video selected"
+            !java.io.File(settings.loadingScreenMediaPath).isFile -> "video missing"
+            else -> null
+        }
+    } catch (_: Exception) { "system state unavailable" }
+
+    fun shouldPlayPowerIntro(context: Context): Boolean = powerIntroBlocker(context) == null
+
+''' + source[end:]
+    p.write_text(source, encoding="utf-8")
+
+    p = base / "aap/AapService.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, "    private var lastWakeHandledTimestamp = 0L", '''    private var dbPowerLostAt = -1L
+    private var dbPowerIntroReturnAt = -1L
+    private var lastWakeHandledTimestamp = 0L''')
+    source = once(source, '                    AppLog.i("WakeDetect: POWER_DISCONNECTED")', '''                    com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power: disconnected")
+                    dbPowerLostAt = SystemClock.elapsedRealtime()
+                    AppLog.i("WakeDetect: POWER_DISCONNECTED")''')
+    source = once(source, '                    AppLog.i("WakeDetect: POWER_CONNECTED")', '''                    com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power: connected")
+                    val dbLostAt = dbPowerLostAt
+                    dbPowerLostAt = -1L
+                    val dbSettings = App.provide(this@AapService).settings
+                    val dbNow = SystemClock.elapsedRealtime()
+                    val dbParked = dbLostAt >= 0L && dbNow - dbLostAt >=
+                        ExternalPowerDisconnectPolicy.delayMs(dbSettings.externalPowerDisconnectDelaySeconds)
+                    val dbBlocker = com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.powerIntroBlocker(this@AapService)
+                    com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record(
+                        "Power intro: parked=$dbParked, connected=" + commManager.isConnected +
+                            ", eligibility=" + (dbBlocker ?: "ready"))
+                    // Preserve the original session-return policy. The visual request is
+                    // independent of its volatile screen-off and session-ended flags.
+                    if (dbParked && dbBlocker == null && !commManager.isConnected &&
+                        !SettingsActivity.isVisible) {
+                        dbPowerIntroReturnAt = dbNow
+                    }
+                    AppLog.i("WakeDetect: POWER_CONNECTED")''')
+    source = once(source, "                    onExternalPowerBack()\n                }\n                Intent.ACTION_POWER_DISCONNECTED", '''                    onExternalPowerBack()
+                    if (dbPowerIntroReturnAt >= 0L && !commManager.isConnected &&
+                        !SettingsActivity.isVisible) {
+                        // Only the visual path: do not restart an already arming wireless stack.
+                        turnScreenOn("external power back")
+                    }
+                    dbPowerIntroReturnAt = -1L
+                }
+                Intent.ACTION_POWER_DISCONNECTED''')
+    source = once(source, '        val raise = if (dbPowerIntro) ScreenOnRaise.HOME else ScreenOnRaisePolicy.decide(', '''        val dbNow = SystemClock.elapsedRealtime()
+        if (dbPowerIntro) {
+            // A normal return and the fallback can both ask; launch once.
+            if (dbLastIntroLaunch >= 0L && dbNow - dbLastIntroLaunch < 2500L) return
+            dbLastIntroLaunch = dbNow
+            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power intro: requesting Home")
+        } else if (source == "external power back") {
+            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record(
+                "Power intro: normal wake; " +
+                    (com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.powerIntroBlocker(this) ?: "projection active"))
+        }
+        val raise = if (dbPowerIntro) ScreenOnRaise.HOME else ScreenOnRaisePolicy.decide(''')
+    source = once(source, "    private var dbPowerLostAt = -1L", "    private var dbLastIntroLaunch = -1L\n    private var dbPowerLostAt = -1L")
+    p.write_text(source, encoding="utf-8")
+
+    p = base / "main/MainActivity.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, '        if (intent.getStringExtra(EXTRA_LAUNCH_SOURCE) == LAUNCH_SOURCE_POWER_INTRO) {', '''        if (intent.getStringExtra(EXTRA_LAUNCH_SOURCE) == LAUNCH_SOURCE_POWER_INTRO) {
+            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power intro: Home received request")''')
+    # Android 8.0 has the legacy TURN_SCREEN_ON window flag instead of the API 27 method.
+    # This is scoped to the explicit, non-secure power intro and released on pause.
+    source = once(source, '    private fun applyTurnScreenOn(launchIntent: Intent?) {', '''    private var dbOwnWakeFlag = false
+
+    @Suppress("DEPRECATION")
+    private fun applyTurnScreenOn(launchIntent: Intent?) {
+        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.O &&
+            launchIntent?.getStringExtra(EXTRA_LAUNCH_SOURCE) == LAUNCH_SOURCE_POWER_INTRO &&
+            com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.shouldPlayPowerIntro(this)) {
+            val flag = android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            if (window.attributes.flags and flag == 0) {
+                window.addFlags(flag)
+                dbOwnWakeFlag = true
+            }
+        }''')
+    source = once(source, "        dbStartup.pause()\n        super.onPause()", '''        dbStartup.pause()
+        if (dbOwnWakeFlag) {
+            @Suppress("DEPRECATION")
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+            dbOwnWakeFlag = false
+        }
+        super.onPause()''')
+    # Keep diagnostic evidence for a skipped request as well as a started video.
+    source = once(source, '            intent.removeExtra(EXTRA_LAUNCH_SOURCE)\n            return\n        }', '''            if (!dbPowerIntroActive) {
+                com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record(
+                    "Power intro: Home skipped; " +
+                        (com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.powerIntroBlocker(this)
+                            ?: "connection already active"))
+            }
+            intent.removeExtra(EXTRA_LAUNCH_SOURCE)
+            return
+        }''')
     p.write_text(source, encoding="utf-8")
 
 if __name__ == "__main__":
