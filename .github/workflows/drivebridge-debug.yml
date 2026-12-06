@@ -113,6 +113,38 @@ jobs:
           mkdir -p dist
           "$APK_SIGNER" sign --ks "$KS" --ks-type PKCS12 --ks-key-alias drivebridge --ks-pass env:KS_PASS --key-pass env:KS_PASS --out "dist/DriveBridge_$VERSION.apk" "$APK"
           "$APK_SIGNER" verify --verbose --print-certs "dist/DriveBridge_$VERSION.apk"
+          # Standalone APKs from the same unsigned release; retain only the selected ABI.
+          ZIPALIGN="$(find "$ANDROID_HOME/build-tools" -type f -name zipalign | sort -V | tail -1)"
+          for ABI in arm64-v8a armeabi-v7a; do
+            RAW="$RUNNER_TEMP/drivebridge-$ABI-raw.apk"
+            ALIGNED="$RUNNER_TEMP/drivebridge-$ABI-aligned.apk"
+            python3 - "$APK" "$RAW" "$ABI" <<'PY'
+          import sys, zipfile
+          source, dest, abi = sys.argv[1:]
+          with zipfile.ZipFile(source) as src, zipfile.ZipFile(dest, 'w') as dst:
+              found = False
+              for info in src.infolist():
+                  name = info.filename
+                  if name.startswith('lib/') and not name.startswith('lib/' + abi + '/'):
+                      continue
+                  if name.startswith('lib/' + abi + '/') and name.endswith('.so'):
+                      found = True
+                  dst.writestr(info, src.read(info))
+              assert found, f'No native libraries for {abi}'
+          PY
+            "$ZIPALIGN" -P 16 -f 4 "$RAW" "$ALIGNED"
+            LITE="DriveBridge-$ABI-$VERSION.apk"
+            "$APK_SIGNER" sign --ks "$KS" --ks-type PKCS12 --ks-key-alias drivebridge --ks-pass env:KS_PASS --key-pass env:KS_PASS --out "$RUNNER_TEMP/$LITE" "$ALIGNED"
+            "$APK_SIGNER" verify --verbose "$RUNNER_TEMP/$LITE"
+            "$ZIPALIGN" -c -P 16 4 "$RUNNER_TEMP/$LITE"
+            AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -1)"
+            "$AAPT" dump badging "$RUNNER_TEMP/$LITE" > "$RUNNER_TEMP/$ABI-badging.txt"
+            grep -q "^native-code: '$ABI'$" "$RUNNER_TEMP/$ABI-badging.txt"
+            grep -q "^sdkVersion:'26'" "$RUNNER_TEMP/$ABI-badging.txt"
+            # The legacy OTA checker ignores ZIP assets; the universal APK stays its only choice.
+            (cd "$RUNNER_TEMP" && zip -0 -q "$GITHUB_WORKSPACE/dist/$LITE.zip" "$LITE")
+            printf '%s: %s bytes\n' "$ABI" "$(stat -c %s "$RUNNER_TEMP/$LITE")" >> "$GITHUB_STEP_SUMMARY"
+          done
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Measure APK and verify compatibility
@@ -151,6 +183,17 @@ jobs:
           pathlib.Path('dist/DriveBridge-size-report.md').write_text(report)
           print(report)
           PY
+          python3 - <<'PY'
+          import pathlib, zipfile
+          report = pathlib.Path('dist/DriveBridge-size-report.md')
+          universal = next(pathlib.Path('dist').glob('DriveBridge_*.apk')).stat().st_size
+          with report.open('a') as f:
+              f.write('\n## Lite variants (APK inside ZIP)\n')
+              for archive in sorted(pathlib.Path('dist').glob('DriveBridge-*.apk.zip')):
+                  with zipfile.ZipFile(archive) as z:
+                      n = z.infolist()[0].file_size
+                  f.write(f'- {archive.name}: {n/1048576:.2f} MiB ({(n/universal-1)*100:+.2f}% vs universal)\n')
+          PY
           cat dist/DriveBridge-size-report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Archive corresponding modified source
         if: steps.sign.outputs.ready == 'true'
@@ -170,7 +213,7 @@ jobs:
             echo "Release already exists; not overwriting signed version."
             exit 0
           fi
-          gh release create "$TAG" "dist/DriveBridge_$VERSION.apk" dist/DriveBridge-source.tar.gz dist/DriveBridge-size-report.md --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "DriveBridge $VERSION" --notes "Experimental Android Auto receiver. Signed with the permanent DriveBridge key. Corresponding modified source attached. Test while parked." --prerelease
+          gh release create "$TAG" "dist/DriveBridge_$VERSION.apk" dist/DriveBridge-source.tar.gz dist/DriveBridge-size-report.md dist/DriveBridge-*.apk.zip --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "DriveBridge $VERSION" --notes "Experimental Android Auto receiver. Signed with the permanent DriveBridge key. Corresponding modified source attached. Test while parked." --prerelease
       - name: Upload signed artifacts
         if: steps.sign.outputs.ready == 'true'
         uses: actions/upload-artifact@v4
