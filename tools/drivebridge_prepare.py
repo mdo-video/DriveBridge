@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.5.0-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>7')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.6.0-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>8')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -37,6 +37,7 @@ def prepare(root):
     add_connection_profile(root)
     add_new_home(root)
     add_simple_settings(root)
+    add_power_diagnostics(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -91,8 +92,12 @@ object DriveBridgeDiagnostics {
 
     private fun report(ctx: Context): String = buildString {
         val settings = Settings(ctx)
-        appendLine("DriveBridge 0.5 — Wireless diagnostics")
+        appendLine("DriveBridge 0.6 — Wireless diagnostics")
         appendLine("Android " + Build.VERSION.RELEASE + " / API " + Build.VERSION.SDK_INT)
+        appendLine("Car power mode: " + settings.externalPowerDisconnect)
+        appendLine("Power delay: " + settings.externalPowerDisconnectDelaySeconds + "s")
+        appendLine("Screen off enabled: " + settings.externalPowerScreenOff)
+        appendLine("Screen lock grant: " + com.andrerinas.openheadunit.utils.ScreenPower.hasLockGrant(ctx))
         appendLine("Wi-Fi: " + status { (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.isWifiEnabled })
         appendLine("Wi-Fi Direct: " + status { ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT) })
         appendLine("Bluetooth: " + status { (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter?.isEnabled })
@@ -910,6 +915,74 @@ class DriveBridgeSettings(
             }.show()
     }
 
+    private var grantStatus: TextView? = null
+    private var powerStatus: TextView? = null
+
+    private fun powerLabel(): String {
+        val battery = host.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+        val plugged = (battery?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, -1) ?: -1)
+        val level = battery?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = battery?.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1) ?: -1
+        val percent = if (level >= 0 && scale > 0) " · Batteria " + (100 * level / scale) + "%" else ""
+        return (if (plugged > 0) "Alimentazione collegata" else if (plugged == 0) "Alimentazione scollegata" else "Alimentazione non rilevata") + percent
+    }
+
+    private fun lockGrantLabel(): String =
+        if (com.andrerinas.openheadunit.utils.ScreenPower.hasLockGrant(host))
+            "Autorizzato · tocca per gestire"
+        else "Non autorizzato · richiesto per spegnere lo schermo"
+
+    private fun requestLockGrant() {
+        val screenPower = com.andrerinas.openheadunit.utils.ScreenPower
+        if (screenPower.hasLockGrant(host)) {
+            AlertDialog.Builder(host).setTitle("Autorizzazione blocco schermo")
+                .setMessage("Puoi revocarla nelle impostazioni di Android. Disattivala anche prima di disinstallare DriveBridge.")
+                .setPositiveButton("Impostazioni Android") { _, _ ->
+                    host.openSetup {
+                        try {
+                            host.startActivity(android.content.Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS))
+                            true
+                        } catch (_: Exception) { false }
+                    }
+                }.setNegativeButton("Chiudi", null).show()
+            return
+        }
+        AlertDialog.Builder(host).setTitle("Spegnimento dello schermo")
+            .setMessage("Android richiede il permesso di amministratore dispositivo per bloccare lo schermo. DriveBridge lo usa per lo standby; non aggira PIN o password. Puoi revocarlo nelle impostazioni di sicurezza.")
+            .setNegativeButton("Annulla", null)
+            .setPositiveButton("Continua") { _, _ ->
+                host.openSetup {
+                    try {
+                        host.startActivity(android.content.Intent(android.app.admin.DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+                            .putExtra(android.app.admin.DevicePolicyManager.EXTRA_DEVICE_ADMIN, screenPower.adminComponent(host))
+                            .putExtra(android.app.admin.DevicePolicyManager.EXTRA_ADD_EXPLANATION, "Blocca lo schermo dopo la perdita dell’alimentazione."))
+                        true
+                    } catch (_: Exception) { false }
+                }
+            }.show()
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus) {
+            grantStatus?.text = lockGrantLabel()
+            powerStatus?.text = powerLabel()
+        }
+    }
+
+    private fun selectPowerDelay(refresh: () -> Unit) {
+        val seconds = intArrayOf(5, 15, 30, 60, 120, 300)
+        val labels = arrayOf("5 secondi", "15 secondi", "30 secondi", "1 minuto", "2 minuti", "5 minuti")
+        var selected = seconds.indexOf(settings.externalPowerDisconnectDelaySeconds)
+        AlertDialog.Builder(host).setTitle("Ritardo standby")
+            .setSingleChoiceItems(labels, selected) { _, which -> selected = which }
+            .setNegativeButton("Annulla", null)
+            .setPositiveButton("Applica") { _, _ ->
+                if (selected in seconds.indices) settings.externalPowerDisconnectDelaySeconds = seconds[selected]
+                refresh()
+            }.show()
+    }
+
     init {
         isFillViewport = true
         setBackgroundColor(bg)
@@ -946,6 +1019,28 @@ class DriveBridgeSettings(
         toggle(connection, "Connessione USB automatica", "Avvia la connessione con un solo dispositivo USB compatibile", settings.autoConnectSingleUsbDevice) {
             settings.autoConnectSingleUsbDevice = it
         }
+        val power = section("ALIMENTAZIONE AUTO")
+        powerStatus = text(powerLabel(), 13f, accent, true)
+        power.full(powerStatus!!, 8)
+        toggle(power, "Modalità auto sotto chiave", "Termina la proiezione quando manca alimentazione; ripristina la connessione terminata da questa funzione al ritorno della corrente.", settings.externalPowerDisconnect) {
+            settings.externalPowerDisconnect = it
+        }
+        lateinit var delayValue: TextView
+        delayValue = row(power, "Ritardo standby", settings.externalPowerDisconnectDelaySeconds.toString() + " secondi") {
+            selectPowerDelay { delayValue.text = settings.externalPowerDisconnectDelaySeconds.toString() + " secondi" }
+        }
+        toggle(power, "Spegni e blocca lo schermo", "Dopo il ritardo, se la modalità auto è attiva. Richiede autorizzazione Android.", settings.externalPowerScreenOff) {
+            settings.externalPowerScreenOff = it
+            if (it && !com.andrerinas.openheadunit.utils.ScreenPower.hasLockGrant(host)) requestLockGrant()
+        }
+        grantStatus = row(power, "Autorizzazione blocco schermo", lockGrantLabel()) { requestLockGrant() }
+        toggle(power, "Avvio dopo il riavvio del tablet", "Android può limitare l’avvio automatico; non accende un dispositivo spento.", settings.autoStartOnBoot) {
+            settings.autoStartOnBoot = it
+        }
+        toggle(power, "Avvio al risveglio dello schermo", "Consente al ricevitore di provare a ripartire quando il tablet si risveglia.", settings.autoStartOnScreenOn) {
+            settings.autoStartOnScreenOn = it
+        }
+        power.full(text("Usa una presa che perde corrente con il quadro spento. Un blocco con PIN può richiedere lo sblocco manuale. Testa la funzione da fermo.", 12f, muted), 8)
         val support = section("MANUTENZIONE")
         row(support, "Diagnostica", "Stato dei permessi e registro delle connessioni") {
             DriveBridgeDiagnostics.show(host)
@@ -1018,6 +1113,24 @@ def add_simple_settings(root):
     source = source.replace("private val pagesHintCheck = Runnable { maybeShowPagesHint() }",
         "private val pagesHintCheck = Runnable { /* Legacy widget hint disabled. */ }")
     home.write_text(source, encoding="utf-8")
+
+
+def add_power_diagnostics(root):
+    path = root / "app/src/main/java/com/andrerinas/openheadunit/aap/AapService.kt"
+    source = path.read_text(encoding="utf-8")
+    diag = "com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record"
+    anchors = {
+        '                    AppLog.i("WakeDetect: POWER_CONNECTED")': 'External power connected',
+        '                    AppLog.i("WakeDetect: POWER_DISCONNECTED")': 'External power disconnected',
+        '    private fun fireExternalPowerDisconnect() {': 'Power disconnect timer elapsed',
+        '    private fun fireExternalPowerScreenOnly() {': 'Power screen-only timer elapsed',
+        '                    AppLog.i("AapService: external-power disconnect: power is back; re-arming the wireless bring-up.")': 'Power restored: wireless rearm',
+    }
+    for anchor, event in anchors.items():
+        if source.count(anchor) != 1:
+            raise ValueError("Power diagnostic anchor changed: " + anchor)
+        source = source.replace(anchor, anchor + '\n        ' + diag + '("' + event + '")', 1)
+    path.write_text(source, encoding="utf-8")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
