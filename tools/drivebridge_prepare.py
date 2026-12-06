@@ -119,8 +119,8 @@ object DriveBridgeDiagnostics {
         appendLine("Paired Bluetooth devices: " + try {
             (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter?.bondedDevices?.size?.toString() ?: "Unknown"
         } catch (_: Exception) { "Unavailable / permission" })
-        appendLine("5 GHz support: " + if (com.andrerinas.openheadunit.drivebridge.ConnectionProfile.wifiEnabled(ctx) == false)
-            "Unknown (Wi-Fi disabled)" else status { (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.is5GHzBandSupported })
+        appendLine("5 GHz support: " + (if (com.andrerinas.openheadunit.drivebridge.ConnectionProfile.wifiEnabled(ctx) == false)
+            "Unknown (Wi-Fi disabled)" else status { (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.is5GHzBandSupported }))
         if (Build.VERSION.SDK_INT >= 31) {
             appendLine("Bluetooth connect permission: " + status { check(ctx, Manifest.permission.BLUETOOTH_CONNECT) })
             appendLine("Bluetooth scan permission: " + status { check(ctx, Manifest.permission.BLUETOOTH_SCAN) })
@@ -582,7 +582,7 @@ class DriveBridgeHome(
     private val usb: MaterialButton
     private val cancel: MaterialButton
     private val projection: MaterialButton
-    private val troubleshooting: TextView
+    private lateinit var troubleshooting: TextView
     private var timedStage: ConnectionStage? = null
     private var lastHint: String = ""
     private val showSlowHint = Runnable {
