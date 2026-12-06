@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.2.2-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>4')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.3.0-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>5')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -34,6 +34,7 @@ def prepare(root):
                 path.write_text(updated, encoding="utf-8")
     add_diagnostics(root)
     add_ota(root)
+    add_connection_profile(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -88,7 +89,7 @@ object DriveBridgeDiagnostics {
 
     private fun report(ctx: Context): String = buildString {
         val settings = Settings(ctx)
-        appendLine("DriveBridge 0.2.2 — Wireless diagnostics")
+        appendLine("DriveBridge 0.3 — Wireless diagnostics")
         appendLine("Android " + Build.VERSION.RELEASE + " / API " + Build.VERSION.SDK_INT)
         appendLine("Wi-Fi: " + status { (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.isWifiEnabled })
         appendLine("Wi-Fi Direct: " + status { ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT) })
@@ -111,6 +112,7 @@ object DriveBridgeDiagnostics {
         appendLine("Enabled connections: " + settings.connectionModes)
         appendLine("Wireless mode: " + settings.wifiConnectionMode)
         appendLine("Native network: " + settings.nativeApStrategy)
+        appendLine("Last native projection transport: " + (com.andrerinas.openheadunit.drivebridge.ConnectionProfile.lastNative(ctx)?.name ?: "not recorded"))
         appendLine("Bluetooth driver selection: " + settings.nativeDriverSelectionMode)
         appendLine("Current stage: " + (ConnectionStageTracker.stage.value?.name ?: "IDLE"))
         appendLine("Network: " + (ConnectionStageTracker.network.value?.let { it.frequencyMhz.toString() + " MHz / " + it.note.name } ?: "not reported"))
@@ -395,6 +397,70 @@ def add_ota(root):
 
 """ + anchor, 1)
     settings.write_text(source, encoding="utf-8")
+
+CONNECTION_PROFILE = r"""package com.andrerinas.openheadunit.drivebridge
+
+import android.content.Context
+import com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics
+import com.andrerinas.openheadunit.connection.wifi.WifiLauncherMode
+import com.andrerinas.openheadunit.connection.wifi.modes.nativeaa.NativeStrategy
+import com.andrerinas.openheadunit.utils.Settings
+
+/** DriveBridge-owned policy; does not change the receiver's handshake or a saved user choice. */
+object ConnectionProfile {
+    private const val PREFS = "drivebridge_connection_profile"
+    private const val LAST_NATIVE = "last_native_transport"
+
+    fun lastNative(context: Context): NativeStrategy? {
+        val id = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(LAST_NATIVE, -1)
+        return NativeStrategy.entries.firstOrNull { it.id == id }
+    }
+
+    fun resolve(context: Context, storedId: Int): NativeStrategy =
+        NativeStrategy.entries.firstOrNull { it.id == storedId }
+            ?: lastNative(context)
+            ?: NativeStrategy.HOTSPOT
+
+    fun transportStarted(context: Context, settings: Settings, usb: Boolean, loopback: Boolean) {
+        if (usb || loopback || settings.wifiConnectionMode != WifiLauncherMode.NATIVE) {
+            DriveBridgeDiagnostics.record("Projection transport started")
+            return
+        }
+        val mode = settings.nativeApStrategy
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putInt(LAST_NATIVE, mode.id).apply()
+        DriveBridgeDiagnostics.record("Native projection transport started: " + mode.name)
+    }
+}
+"""
+
+def add_connection_profile(root):
+    base = root / "app/src/main/java/com/andrerinas/openheadunit"
+    dest = base / "drivebridge"
+    dest.mkdir(exist_ok=True)
+    (dest / "ConnectionProfile.kt").write_text(CONNECTION_PROFILE, encoding="utf-8")
+    settings = base / "utils/Settings.kt"
+    source = settings.read_text(encoding="utf-8")
+    anchor = 'get() = NativeStrategy.byIdOrDefault(prefs.getInt("native-ap-transport", -1))'
+    if source.count(anchor) != 1:
+        raise ValueError("Native transport setting anchor changed")
+    # Settings uses its own Context property, confirmed in the pinned source.
+    source = source.replace(anchor, 'get() = com.andrerinas.openheadunit.drivebridge.ConnectionProfile.resolve(context, prefs.getInt("native-ap-transport", -1))', 1)
+    settings.write_text(source, encoding="utf-8")
+    comm = base / "connection/CommManager.kt"
+    source = comm.read_text(encoding="utf-8")
+    anchor = "_connectionState.value = ConnectionState.TransportStarted"
+    if source.count(anchor) != 1:
+        raise ValueError("Projection transport start anchor changed")
+    source = source.replace(anchor, anchor + '''
+                try {
+                    com.andrerinas.openheadunit.drivebridge.ConnectionProfile.transportStarted(
+                        context, settings, isUsbSession, isLoopbackSession)
+                } catch (_: Exception) {
+                    // Recording a preference must never break a working projection.
+                }''', 1)
+    comm.write_text(source, encoding="utf-8")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
