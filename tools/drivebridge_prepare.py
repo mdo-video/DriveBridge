@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.4.0-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>6')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.5.0-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>7')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -36,6 +36,7 @@ def prepare(root):
     add_ota(root)
     add_connection_profile(root)
     add_new_home(root)
+    add_simple_settings(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -90,7 +91,7 @@ object DriveBridgeDiagnostics {
 
     private fun report(ctx: Context): String = buildString {
         val settings = Settings(ctx)
-        appendLine("DriveBridge 0.4 — Wireless diagnostics")
+        appendLine("DriveBridge 0.5 — Wireless diagnostics")
         appendLine("Android " + Build.VERSION.RELEASE + " / API " + Build.VERSION.SDK_INT)
         appendLine("Wi-Fi: " + status { (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.isWifiEnabled })
         appendLine("Wi-Fi Direct: " + status { ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT) })
@@ -779,6 +780,244 @@ def add_new_home(root):
         raise ValueError("Launcher icon anchor changed")
     source = source.replace(anchor, 'android:icon="@drawable/ic_drivebridge_app"')
     manifest.write_text(source, encoding="utf-8")
+
+SIMPLE_SETTINGS = r"""package com.andrerinas.openheadunit.drivebridge
+
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.switchmaterial.SwitchMaterial
+import com.andrerinas.openheadunit.App
+import com.andrerinas.openheadunit.BuildConfig
+import com.andrerinas.openheadunit.aap.AapService
+import com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics
+import com.andrerinas.openheadunit.connection.wifi.WifiLauncherMode
+import com.andrerinas.openheadunit.connection.wifi.modes.nativeaa.NativeStrategy
+import com.andrerinas.openheadunit.main.SettingsActivity
+
+/** Essential settings, using the receiver's existing preference store and settings hold. */
+class DriveBridgeSettings(
+    private val host: SettingsActivity,
+    private val advanced: () -> Unit
+) : ScrollView(host) {
+    private val settings = App.provide(host).settings
+    private val bg = Color.rgb(17, 21, 24)
+    private val surface = Color.rgb(29, 35, 40)
+    private val fg = Color.rgb(232, 238, 241)
+    private val muted = Color.rgb(170, 184, 192)
+    private val accent = Color.rgb(169, 214, 225)
+    private val panel: LinearLayout
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
+    private fun rounded(color: Int, radius: Int) = GradientDrawable().apply {
+        setColor(color); cornerRadius = dp(radius).toFloat()
+    }
+    private fun text(value: String, size: Float, color: Int, bold: Boolean = false) =
+        TextView(host).apply {
+            text = value; textSize = size; setTextColor(color)
+            if (bold) setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+        }
+    private fun LinearLayout.full(view: View, top: Int = 0) {
+        addView(view, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) })
+    }
+    private fun section(name: String): LinearLayout {
+        panel.full(text(name, 13f, accent, true), 20)
+        return LinearLayout(host).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(surface, 20)
+            setPadding(dp(16), dp(6), dp(16), dp(6))
+            panel.full(this, 8)
+        }
+    }
+    private fun row(parent: LinearLayout, title: String, description: String, click: () -> Unit): TextView {
+        val box = LinearLayout(host).apply {
+            orientation = LinearLayout.VERTICAL
+            minimumHeight = dp(64)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(10))
+            isClickable = true
+            isFocusable = true
+            val ripple = android.util.TypedValue()
+            if (host.theme.resolveAttribute(android.R.attr.selectableItemBackground, ripple, true))
+                setBackgroundResource(ripple.resourceId)
+            setOnClickListener { click() }
+        }
+        box.full(text(title, 16f, fg, true))
+        val subtitle = text(description, 13f, muted)
+        box.full(subtitle, 4)
+        parent.full(box)
+        return subtitle
+    }
+    private fun toggle(parent: LinearLayout, title: String, description: String, initial: Boolean, change: (Boolean) -> Unit) {
+        val box = LinearLayout(host).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(68)
+            setPadding(0, dp(10), 0, dp(10))
+        }
+        val copy = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL }
+        copy.full(text(title, 16f, fg, true))
+        copy.full(text(description, 13f, muted), 4)
+        box.addView(copy, LinearLayout.LayoutParams(0, -2, 1f))
+        val switch = SwitchMaterial(host).apply {
+            isChecked = initial
+            contentDescription = title
+            setOnCheckedChangeListener { _, checked -> change(checked) }
+        }
+        box.addView(switch, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(12) })
+        parent.full(box)
+    }
+    private fun networkLabel(): String = when {
+        settings.wifiConnectionMode != WifiLauncherMode.NATIVE -> "Modalità avanzata attiva"
+        settings.nativeApStrategy == NativeStrategy.HOTSPOT -> "Hotspot del tablet · consigliato"
+        else -> "Wi-Fi Direct"
+    }
+    private fun selectNetwork(refresh: () -> Unit) {
+        if (settings.wifiConnectionMode != WifiLauncherMode.NATIVE) {
+            AlertDialog.Builder(host).setTitle("Modalità avanzata")
+                .setMessage("La connessione attuale non usa il wireless nativo. Modificala nelle impostazioni avanzate.")
+                .setPositiveButton("Avanzate") { _, _ -> advanced() }.setNegativeButton("Annulla", null).show()
+            return
+        }
+        if (App.provide(host).commManager.isConnected) {
+            AlertDialog.Builder(host).setTitle("Android Auto connesso")
+                .setMessage("Disconnetti Android Auto prima di cambiare il tipo di rete.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        var selected = if (settings.nativeApStrategy == NativeStrategy.HOTSPOT) 0 else 1
+        AlertDialog.Builder(host).setTitle("Rete wireless")
+            .setSingleChoiceItems(arrayOf("Hotspot del tablet (consigliato)", "Wi-Fi Direct"), selected) { _, which -> selected = which }
+            .setNegativeButton("Annulla", null)
+            .setPositiveButton("Applica") { _, _ ->
+                if (App.provide(host).commManager.isConnected) {
+                    android.widget.Toast.makeText(host, "Disconnetti prima Android Auto", android.widget.Toast.LENGTH_SHORT).show()
+                } else {
+                    val mode = if (selected == 0) NativeStrategy.HOTSPOT else NativeStrategy.WIFI_DIRECT
+                    if (mode != settings.nativeApStrategy) {
+                        settings.nativeApStrategy = mode
+                        AapService.applyWirelessSettings(host, startWireless = settings.showsWifi())
+                    }
+                    refresh()
+                }
+            }.show()
+    }
+
+    init {
+        isFillViewport = true
+        setBackgroundColor(bg)
+        panel = LinearLayout(host).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+        }
+        addView(panel, LayoutParams(-1, -2))
+        val header = LinearLayout(host).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val back = MaterialButton(host).apply {
+            text = "‹"; textSize = 28f; isAllCaps = false
+            contentDescription = "Indietro"
+            minimumWidth = 0; minWidth = 0
+            cornerRadius = dp(24)
+            backgroundTintList = ColorStateList.valueOf(surface)
+            setTextColor(fg)
+            setOnClickListener { host.finish() }
+        }
+        header.addView(back, LinearLayout.LayoutParams(dp(54), dp(52)).apply { marginEnd = dp(12) })
+        header.addView(text("Impostazioni", 25f, fg, true), LinearLayout.LayoutParams(0, -2, 1f))
+        panel.full(header)
+        panel.full(text("DriveBridge · Configurazione essenziale", 14f, muted), 8)
+        val connection = section("CONNESSIONE")
+        lateinit var current: TextView
+        current = row(connection, "Rete wireless", networkLabel()) {
+            selectNetwork { current.text = networkLabel() }
+        }
+        toggle(connection, "Riconnessione all’apertura", "Prova a riprendere l’ultima connessione", settings.autoConnectLastSession) {
+            settings.autoConnectLastSession = it
+        }
+        toggle(connection, "Connessione USB automatica", "Avvia la connessione con un solo dispositivo USB compatibile", settings.autoConnectSingleUsbDevice) {
+            settings.autoConnectSingleUsbDevice = it
+        }
+        val support = section("MANUTENZIONE")
+        row(support, "Diagnostica", "Stato dei permessi e registro delle connessioni") {
+            DriveBridgeDiagnostics.show(host)
+        }
+        row(support, "Impostazioni avanzate", "Audio, video, compatibilità e configurazione del ricevitore") {
+            advanced()
+        }
+        val about = section("INFORMAZIONI")
+        about.full(text("DriveBridge " + BuildConfig.VERSION_NAME, 15f, fg, true), 8)
+        about.full(text("Ricevitore Android Auto basato su Open Headunit · AGPL-3.0", 13f, muted), 6)
+        row(about, "Codice sorgente", "GitHub · mdo-video/DriveBridge") {
+            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW,
+                android.net.Uri.parse("https://github.com/mdo-video/DriveBridge"))
+            try { host.startActivity(intent) } catch (_: android.content.ActivityNotFoundException) {
+                android.widget.Toast.makeText(host, "Nessun browser disponibile", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+}
+"""
+
+def add_simple_settings(root):
+    base = root / "app/src/main/java/com/andrerinas/openheadunit"
+    (base / "drivebridge/DriveBridgeSettings.kt").write_text(SIMPLE_SETTINGS, encoding="utf-8")
+    activity = base / "main/SettingsActivity.kt"
+    source = activity.read_text(encoding="utf-8")
+    anchor = "        setContentView(R.layout.activity_settings)"
+    if source.count(anchor) != 1:
+        raise ValueError("Settings content anchor changed")
+    source = source.replace(anchor, '''        if (intent.getBooleanExtra("drivebridge_simple_settings", false)) {
+            val simple = com.andrerinas.openheadunit.drivebridge.DriveBridgeSettings(this) {
+                intent.removeExtra("drivebridge_simple_settings")
+                recreate()
+            }
+            simple.id = R.id.settings_nav_host
+            setContentView(simple)
+            SystemUI.apply(window, simple, appSettings.fullscreenMode, notesCanvas = false)
+            SystemUI.keepLegacyBarsHidden(window, appSettings.fullscreenMode)
+            return
+        }
+
+''' + anchor, 1)
+    activity.write_text(source, encoding="utf-8")
+    home = base / "main/HomeFragment.kt"
+    source = home.read_text(encoding="utf-8")
+    anchor = "onSettings = { startActivity(Intent(requireContext(), SettingsActivity::class.java)) },"
+    if source.count(anchor) != 1:
+        raise ValueError("DriveBridge settings action changed")
+    source = source.replace(anchor, '''onSettings = { startActivity(Intent(requireContext(), SettingsActivity::class.java)
+                .putExtra("drivebridge_simple_settings", true)) },''', 1)
+    # Disable only legacy visual work; leave connection observers, permission flows and
+    # service state handling unchanged.
+    source = source.replace("        HomeWidgets.startListening(requireContext())", "        // DriveBridge has no home widgets.")
+    source = source.replace("        HomeWidgets.stopListening()", "        // No widget host started.")
+    source = source.replace("        HomeWidgets.releaseViews()", "        // No widget views created.")
+    anchor = "        updateLauncherViews()\n        renderHome()\n        startHomeInfo()\n"
+    if source.count(anchor) != 1:
+        raise ValueError("Legacy home resume anchor changed")
+    source = source.replace(anchor, "        renderHome()\n", 1)
+    start = source.index("        val palette = homePalette(ctx)\n", source.index("    private fun renderHome() {"))
+    end = source.index("        scheduleCardFit(root)\n", start) + len("        scheduleCardFit(root)\n")
+    source = source[:start] + '''        val waiting = homeWifiStatus?.isWaitingForHotspot == true
+        renderedHotspotWait = waiting
+        driveBridgeHome?.render(decision, appSettings, reconnectSecondsLeft,
+            ConnectionStageTracker.network.value?.let { networkText(it) }, waiting)
+        driveBridgeHome?.bringToFront()
+        renderWifiStatus()
+        reportBringUpOwner()
+''' + source[end:]
+    source = source.replace("private val pagesHintCheck = Runnable { maybeShowPagesHint() }",
+        "private val pagesHintCheck = Runnable { /* Legacy widget hint disabled. */ }")
+    home.write_text(source, encoding="utf-8")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
