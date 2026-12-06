@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.8.0-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>10')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.9.0-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>11')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -38,6 +38,7 @@ def prepare(root):
     add_new_home(root)
     add_simple_settings(root)
     add_power_diagnostics(root)
+    add_compatibility_guidance(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -92,7 +93,7 @@ object DriveBridgeDiagnostics {
 
     private fun report(ctx: Context): String = buildString {
         val settings = Settings(ctx)
-        appendLine("DriveBridge 0.8 — Wireless diagnostics")
+        appendLine("DriveBridge 0.9 — Wireless diagnostics")
         appendLine("Android " + Build.VERSION.RELEASE + " / API " + Build.VERSION.SDK_INT)
         appendLine("Supported ABIs: " + Build.SUPPORTED_ABIS.joinToString())
         appendLine("Process architecture: " + (if (android.os.Process.is64Bit()) "64-bit" else "32-bit"))
@@ -118,7 +119,8 @@ object DriveBridgeDiagnostics {
         appendLine("Paired Bluetooth devices: " + try {
             (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter?.bondedDevices?.size?.toString() ?: "Unknown"
         } catch (_: Exception) { "Unavailable / permission" })
-        appendLine("5 GHz support: " + status { (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.is5GHzBandSupported })
+        appendLine("5 GHz support: " + if (com.andrerinas.openheadunit.drivebridge.ConnectionProfile.wifiEnabled(ctx) == false)
+            "Unknown (Wi-Fi disabled)" else status { (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.is5GHzBandSupported })
         if (Build.VERSION.SDK_INT >= 31) {
             appendLine("Bluetooth connect permission: " + status { check(ctx, Manifest.permission.BLUETOOTH_CONNECT) })
             appendLine("Bluetooth scan permission: " + status { check(ctx, Manifest.permission.BLUETOOTH_SCAN) })
@@ -133,6 +135,8 @@ object DriveBridgeDiagnostics {
         appendLine("Enabled connections: " + settings.connectionModes)
         appendLine("Wireless mode: " + settings.wifiConnectionMode)
         appendLine("Native network: " + settings.nativeApStrategy)
+        appendLine("Recommended native network: " + com.andrerinas.openheadunit.drivebridge.ConnectionProfile.recommended(ctx))
+        appendLine("Connection state: " + com.andrerinas.openheadunit.App.provide(ctx).commManager.connectionState.value.javaClass.simpleName)
         appendLine("Last native projection transport: " + (com.andrerinas.openheadunit.drivebridge.ConnectionProfile.lastNative(ctx)?.name ?: "not recorded"))
         appendLine("Bluetooth driver selection: " + settings.nativeDriverSelectionMode)
         appendLine("Current stage: " + (ConnectionStageTracker.stage.value?.name ?: "IDLE"))
@@ -477,7 +481,16 @@ object ConnectionProfile {
     fun resolve(context: Context, storedId: Int): NativeStrategy =
         NativeStrategy.entries.firstOrNull { it.id == storedId }
             ?: lastNative(context)
-            ?: NativeStrategy.HOTSPOT
+            ?: recommended(context)
+
+    fun recommended(context: Context): NativeStrategy =
+        lastNative(context) ?: if (android.os.Build.VERSION.SDK_INT <= 28 &&
+            context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WIFI_DIRECT))
+            NativeStrategy.WIFI_DIRECT else NativeStrategy.HOTSPOT
+
+    fun wifiEnabled(context: Context): Boolean? = try {
+        (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager)?.isWifiEnabled
+    } catch (_: Exception) { null }
 
     fun transportStarted(context: Context, settings: Settings, usb: Boolean, loopback: Boolean) {
         if (usb || loopback || settings.wifiConnectionMode != WifiLauncherMode.NATIVE) {
@@ -569,6 +582,19 @@ class DriveBridgeHome(
     private val usb: MaterialButton
     private val cancel: MaterialButton
     private val projection: MaterialButton
+    private val troubleshooting: TextView
+    private var timedStage: ConnectionStage? = null
+    private var lastHint: String = ""
+    private val showSlowHint = Runnable {
+        troubleshooting.text = lastHint
+        troubleshooting.visibility = View.VISIBLE
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(showSlowHint)
+        timedStage = null
+        super.onDetachedFromWindow()
+    }
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
     private fun shape(color: Int, radius: Int): GradientDrawable = GradientDrawable().apply {
         setColor(color); cornerRadius = dp(radius).toFloat()
@@ -633,6 +659,8 @@ class DriveBridgeHome(
         content.addFull(detail, 6)
         network = label("", 13f, muted)
         content.addFull(network, 5)
+        troubleshooting = label("", 13f, accent).apply { visibility = View.GONE }
+        content.addFull(troubleshooting, 8)
         progress = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             isIndeterminate = true
             indeterminateTintList = ColorStateList.valueOf(accent)
@@ -698,6 +726,26 @@ class DriveBridgeHome(
             val mode = if (settings.nativeApStrategy == NativeStrategy.HOTSPOT) "Hotspot" else "Wi-Fi Direct"
             "Wireless · " + (networkLine ?: mode)
         } else "USB"
+        val direct = settings.nativeApStrategy == NativeStrategy.WIFI_DIRECT
+        val nativeWifi = settings.showsWifi() &&
+            settings.wifiConnectionMode == com.andrerinas.openheadunit.connection.wifi.WifiLauncherMode.NATIVE
+        val wifiOff = nativeWifi && direct && ConnectionProfile.wifiEnabled(context) == false
+        val phase = decision.stage?.takeIf { nativeWifi && !active && decision.primary == HomePrimaryPolicy.Connection.WIFI &&
+            it in setOf(ConnectionStage.CREATING_NETWORK, ConnectionStage.PHONE_ANSWERED, ConnectionStage.SENDING_CREDENTIALS, ConnectionStage.PHONE_JOINING) }
+        lastHint = if (direct)
+            "Connessione lenta? Verifica il Wi-Fi del telefono e del tablet. Se non riesce, annulla e prova Hotspot nelle impostazioni."
+            else "Connessione lenta? Se non riesce, annulla e prova Wi-Fi Direct nelle impostazioni."
+        if (phase != timedStage) {
+            removeCallbacks(showSlowHint)
+            timedStage = phase
+            troubleshooting.visibility = View.GONE
+            if (phase != null && !wifiOff) postDelayed(showSlowHint, 35_000L)
+        }
+        if (wifiOff && !active) {
+            removeCallbacks(showSlowHint)
+            troubleshooting.text = "Wi-Fi spento: attivalo prima di usare Wi-Fi Direct."
+            troubleshooting.visibility = View.VISIBLE
+        } else if (phase == null) troubleshooting.visibility = View.GONE
         progress.visibility = if (busy) View.VISIBLE else View.GONE
         wifi.visibility = if (!active && settings.showsWifi()) View.VISIBLE else View.GONE
         usb.visibility = if (!active && settings.showsUsb()) View.VISIBLE else View.GONE
@@ -931,9 +979,16 @@ class DriveBridgeSettings(
     }
     private fun networkLabel(): String = when {
         settings.wifiConnectionMode != WifiLauncherMode.NATIVE -> "Modalità avanzata attiva"
-        settings.nativeApStrategy == NativeStrategy.HOTSPOT -> "Hotspot del tablet · consigliato"
-        else -> "Wi-Fi Direct"
+        else -> networkName(settings.nativeApStrategy) +
+            if (settings.nativeApStrategy == ConnectionProfile.recommended(host)) " · consigliato" else ""
     }
+
+    private fun networkName(mode: NativeStrategy): String =
+        if (mode == NativeStrategy.HOTSPOT) "Hotspot del tablet" else "Wi-Fi Direct"
+
+    private fun networkOption(mode: NativeStrategy): String =
+        networkName(mode) + if (mode == ConnectionProfile.recommended(host)) " (consigliato)" else ""
+
     private fun selectNetwork(refresh: () -> Unit) {
         if (settings.wifiConnectionMode != WifiLauncherMode.NATIVE) {
             AlertDialog.Builder(host).setTitle("Modalità avanzata")
@@ -949,7 +1004,7 @@ class DriveBridgeSettings(
         }
         var selected = if (settings.nativeApStrategy == NativeStrategy.HOTSPOT) 0 else 1
         AlertDialog.Builder(host).setTitle("Rete wireless")
-            .setSingleChoiceItems(arrayOf("Hotspot del tablet (consigliato)", "Wi-Fi Direct"), selected) { _, which -> selected = which }
+            .setSingleChoiceItems(arrayOf(networkOption(NativeStrategy.HOTSPOT), networkOption(NativeStrategy.WIFI_DIRECT)), selected) { _, which -> selected = which }
             .setNegativeButton("Annulla", null)
             .setPositiveButton("Applica") { _, _ ->
                 if (App.provide(host).commManager.isConnected) {
@@ -1062,6 +1117,16 @@ class DriveBridgeSettings(
         lateinit var current: TextView
         current = row(connection, "Rete wireless", networkLabel()) {
             selectNetwork { current.text = networkLabel() }
+        }
+        connection.full(text("Modalità consigliata: " + networkName(ConnectionProfile.recommended(host)) +
+            ". Si basa sull’ultima proiezione avviata o sulla versione di Android. La tua scelta manuale resta invariata.", 12f, muted), 6)
+        row(connection, "Verifica Wi-Fi", if (ConnectionProfile.wifiEnabled(host) == true) "Wi-Fi attivo" else "Controlla lo stato del Wi-Fi") {
+            host.openSetup {
+                try {
+                    host.startActivity(android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS))
+                    true
+                } catch (_: Exception) { false }
+            }
         }
         toggle(connection, "Riconnessione all’apertura", "Prova a riprendere l’ultima connessione", settings.autoConnectLastSession) {
             settings.autoConnectLastSession = it
@@ -1208,6 +1273,33 @@ def add_power_diagnostics(root):
         if source.count(anchor) != 1:
             raise ValueError("Power diagnostic anchor changed: " + anchor)
         source = source.replace(anchor, anchor + '\n        ' + diag + '("' + event + '")', 1)
+    path.write_text(source, encoding="utf-8")
+
+
+def add_compatibility_guidance(root):
+    base = root / "app/src/main/java/com/andrerinas/openheadunit"
+    path = base / "main/HomeFragment.kt"
+    source = path.read_text(encoding="utf-8")
+    anchor = '        com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("onWifiClicked")'
+    if source.count(anchor) != 1:
+        raise ValueError("Manual wireless anchor changed")
+    source = source.replace(anchor, anchor + '''
+        val dbSettings = App.provide(requireContext()).settings
+        if (!commManager.isConnected && dbSettings.wifiConnectionMode == WifiLauncherMode.NATIVE &&
+            dbSettings.nativeApStrategy == com.andrerinas.openheadunit.connection.wifi.modes.nativeaa.NativeStrategy.WIFI_DIRECT &&
+            com.andrerinas.openheadunit.drivebridge.ConnectionProfile.wifiEnabled(requireContext()) == false) {
+            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Wi-Fi Direct preflight: Wi-Fi disabled")
+            androidx.appcompat.app.AlertDialog.Builder(requireContext())
+                .setTitle("Attiva il Wi-Fi")
+                .setMessage("Wi-Fi Direct richiede il Wi-Fi attivo sul tablet. Attivalo e riprova.")
+                .setNegativeButton("Annulla", null)
+                .setPositiveButton("Impostazioni Wi-Fi") { _, _ ->
+                    try { startActivity(Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)) }
+                    catch (_: Exception) {}
+                }.show()
+            return
+        }
+''', 1)
     path.write_text(source, encoding="utf-8")
 
 if __name__ == "__main__":
