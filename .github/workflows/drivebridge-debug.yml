@@ -1,0 +1,51 @@
+name: DriveBridge 0.1 - debug APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout build overlay
+        uses: actions/checkout@v4
+      - name: Checkout pinned stable receiver
+        uses: actions/checkout@v4
+        with:
+          repository: andreknieriem/open-headunit
+          ref: 5bc893a9c2abf39511f390d49fc55606024761f1
+          path: receiver
+          persist-credentials: false
+          lfs: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Apply DriveBridge identity
+        run: python3 tools/drivebridge_prepare.py receiver
+      - name: Install Android SDK and native toolchain
+        run: sdkmanager 'platforms;android-36' 'ndk;29.0.14206865' 'cmake;3.22.1'
+      - name: Compile receiver
+        working-directory: receiver
+        run: bash gradlew --no-daemon :app:assembleGithubDebug
+      - name: Archive corresponding modified source and original licensing
+        uses: actions/upload-artifact@v4
+        with:
+          name: DriveBridge-0.1-alpha01-source
+          include-hidden-files: true
+          path: |
+            receiver/**
+            !receiver/.git/**
+            !receiver/.gradle/**
+            !receiver/**/build/**
+            !receiver/**/.cxx/**
+          if-no-files-found: error
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DriveBridge-0.1-alpha01-debug
+          path: receiver/app/build/outputs/apk/github/debug/*.apk
+          if-no-files-found: error
