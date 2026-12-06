@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.6.0-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>8')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.7.0-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>9')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -92,8 +92,18 @@ object DriveBridgeDiagnostics {
 
     private fun report(ctx: Context): String = buildString {
         val settings = Settings(ctx)
-        appendLine("DriveBridge 0.6 — Wireless diagnostics")
+        appendLine("DriveBridge 0.7 — Wireless diagnostics")
         appendLine("Android " + Build.VERSION.RELEASE + " / API " + Build.VERSION.SDK_INT)
+        appendLine("Supported ABIs: " + Build.SUPPORTED_ABIS.joinToString())
+        appendLine("Installed APK: " + (java.io.File(ctx.applicationInfo.sourceDir).length() / 1048576.0).let { String.format(java.util.Locale.US, "%.2f MiB", it) })
+        val runtime = Runtime.getRuntime()
+        appendLine("Java heap used: " + ((runtime.totalMemory() - runtime.freeMemory()) / 1048576L) + " MiB")
+        appendLine("Java heap limit: " + (runtime.maxMemory() / 1048576L) + " MiB")
+        val memory = android.os.Debug.MemoryInfo()
+        android.os.Debug.getMemoryInfo(memory)
+        appendLine("Process PSS: " + (memory.totalPss / 1024L) + " MiB")
+        appendLine("Build: " + (if (com.andrerinas.openheadunit.BuildConfig.DEBUG) "debug" else "release"))
+
         appendLine("Car power mode: " + settings.externalPowerDisconnect)
         appendLine("Power delay: " + settings.externalPowerDisconnectDelaySeconds + "s")
         appendLine("Screen off enabled: " + settings.externalPowerScreenOff)
