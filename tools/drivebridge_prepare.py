@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.9.1-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>12')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.9.2-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>13')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -40,6 +40,7 @@ def prepare(root):
     add_power_diagnostics(root)
     add_compatibility_guidance(root)
     add_listener_diagnostics(root)
+    add_wireless_recovery(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -94,7 +95,7 @@ object DriveBridgeDiagnostics {
 
     private fun report(ctx: Context): String = buildString {
         val settings = Settings(ctx)
-        appendLine("DriveBridge 0.9.1 — Wireless diagnostics")
+        appendLine("DriveBridge 0.9.2 — Wireless diagnostics")
         appendLine("Android " + Build.VERSION.RELEASE + " / API " + Build.VERSION.SDK_INT)
         appendLine("Supported ABIs: " + Build.SUPPORTED_ABIS.joinToString())
         appendLine("Process architecture: " + (if (android.os.Process.is64Bit()) "64-bit" else "32-bit"))
@@ -137,6 +138,7 @@ object DriveBridgeDiagnostics {
         appendLine("Wireless mode: " + settings.wifiConnectionMode)
         appendLine("Native network: " + settings.nativeApStrategy)
         appendLine("Recommended native network: " + com.andrerinas.openheadunit.drivebridge.ConnectionProfile.recommended(ctx))
+        appendLine("Wireless recovery enabled: " + com.andrerinas.openheadunit.drivebridge.ConnectionProfile.recoveryEnabled(ctx))
         val state = com.andrerinas.openheadunit.App.provide(ctx).commManager.connectionState.value
         appendLine("Connection state: " + when (state) {
             is CommManager.ConnectionState.Disconnected -> "DISCONNECTED (" + state.reason.name + ", ended by " + state.endedBy.name + ")"
@@ -481,6 +483,26 @@ import com.andrerinas.openheadunit.utils.Settings
 object ConnectionProfile {
     private const val PREFS = "drivebridge_connection_profile"
     private const val LAST_NATIVE = "last_native_transport"
+    private const val RECOVERY = "wireless_recovery"
+    private var recoveryUsed = false
+
+    fun recoveryEnabled(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(RECOVERY, android.os.Build.VERSION.SDK_INT <= 28)
+
+    fun setRecoveryEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(RECOVERY, enabled).apply()
+    }
+
+    @Synchronized fun claimRecovery(): Boolean {
+        if (recoveryUsed) return false
+        recoveryUsed = true
+        return true
+    }
+
+    @Synchronized fun resetRecovery() { recoveryUsed = false }
+
 
     fun lastNative(context: Context): NativeStrategy? {
         val id = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -508,6 +530,7 @@ object ConnectionProfile {
             return
         }
         val mode = settings.nativeApStrategy
+        resetRecovery()
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putInt(LAST_NATIVE, mode.id).apply()
         DriveBridgeDiagnostics.record("Native projection transport started: " + mode.name)
@@ -1140,6 +1163,9 @@ class DriveBridgeSettings(
                 } catch (_: Exception) { false }
             }
         }
+        toggle(connection, "Recupero wireless", "Su Wi-Fi Direct, consente un solo ripristino automatico dopo ripetuti tentativi Bluetooth senza risposta Android Auto. Non interrompe una proiezione attiva.", ConnectionProfile.recoveryEnabled(host)) {
+            ConnectionProfile.setRecoveryEnabled(host, it)
+        }
         toggle(connection, "Riconnessione all’apertura", "Prova a riprendere l’ultima connessione", settings.autoConnectLastSession) {
             settings.autoConnectLastSession = it
         }
@@ -1342,6 +1368,84 @@ def add_listener_diagnostics(root):
                 raise ValueError("AA diagnostic anchor changed: " + anchor)
             loop = loop.replace(anchor, anchor + "\n                        " + diag + '("' + event + '")', 1)
     source = source[:start] + loop + source[end:]
+    path.write_text(source, encoding="utf-8")
+
+
+def add_wireless_recovery(root):
+    base = root / "app/src/main/java/com/andrerinas/openheadunit"
+    path = base / "connection/wifi/modes/WifiLauncherNative.kt"
+    source = path.read_text(encoding="utf-8")
+    anchor = "    private var softApCredentialsProvider: SoftApCredentialsProvider? = null"
+    if source.count(anchor) != 1:
+        raise ValueError("Recovery launcher anchor changed")
+    source = source.replace(anchor, anchor + '''
+    private var dbRecoveryJob: kotlinx.coroutines.Job? = null
+
+    /** A single bounded recovery per process or successful wireless session. Never resets a
+     * live handoff, changes the transport, cycles Bluetooth or lifts a user cancellation. */
+    private fun scheduleDriveBridgeRecovery() {
+        dbRecoveryJob?.cancel()
+        if (strategy != NativeStrategy.WIFI_DIRECT) return
+        val profile = com.andrerinas.openheadunit.drivebridge.ConnectionProfile
+        if (!profile.recoveryEnabled(service) ||
+            profile.lastNative(service) != NativeStrategy.WIFI_DIRECT) return
+        val owner = handshakeManager ?: return
+        dbRecoveryJob = service.serviceScope.launch {
+            kotlinx.coroutines.delay(100_000L)
+            val comm = App.provide(service).commManager
+            repeat(8) {
+                if (manager.active !== this@WifiLauncherNative || !manager.activeIsStarted ||
+                    handshakeManager !== owner || comm.isConnected || comm.isBusy ||
+                    owner.hasPhoneOpenedAaChannelThisArming() || manager.cancelledByUser ||
+                    service.userExitedAA || service.wirelessPausedForSettings ||
+                    SettingsActivity.isForeground || !profile.recoveryEnabled(service) ||
+                    profile.wifiEnabled(service) != true ||
+                    com.andrerinas.openheadunit.utils.ScreenPower.isInteractive(service) != true ||
+                    NativeAaHandshakeManager.transportRoute(service) != ExternalBtTransportPolicy.Route.NORMAL) return@launch
+                if (!owner.isAttemptInFlight() && !owner.isMeasuringDaemon() &&
+                    owner.unansweredPokeCount() >= 2 &&
+                    ConnectionStageTracker.stage.value == ConnectionStage.WAKING_PHONE) {
+                    if (!profile.claimRecovery()) return@launch
+                    com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Wireless recovery: one guarded Wi-Fi Direct rearm")
+                    dbRecoveryJob = null
+                    manager.setActiveFromSettings(force = true, userRequested = false)
+                    return@launch
+                }
+                kotlinx.coroutines.delay(5_000L)
+            }
+            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Wireless recovery: no safe idle window")
+        }
+    }
+''', 1)
+    anchor = "            handshakeManager?.triggerEarlyWake(service.userExitedAA)"
+    if source.count(anchor) != 1:
+        raise ValueError("Recovery startup anchor changed")
+    source = source.replace(anchor, anchor + "\n            scheduleDriveBridgeRecovery()", 1)
+    anchor = "    override fun stop(seq: WifiLauncherStopSequence) {"
+    if source.count(anchor) != 1:
+        raise ValueError("Recovery cleanup anchor changed")
+    source = source.replace(anchor, anchor + "\n        dbRecoveryJob?.cancel()\n        dbRecoveryJob = null", 1)
+    path.write_text(source, encoding="utf-8")
+    # Keep manual connection gestures from immediately restarting a wake just sent.
+    path = base / "main/HomeFragment.kt"
+    source = path.read_text(encoding="utf-8")
+    anchor = "    private fun onWifiClicked() {"
+    if source.count(anchor) != 1:
+        raise ValueError("Recovery manual button anchor changed")
+    source = source.replace(anchor, "    private var dbLastManualWifiTap = -10_000L\n\n" + anchor, 1)
+    anchor = "        if (showsBringUp(HomePrimaryPolicy.Connection.WIFI)) return"
+    if source.count(anchor) != 1:
+        raise ValueError("Recovery duplicate tap anchor changed")
+    source = source.replace(anchor, anchor + '''
+        if (!commManager.isConnected && App.provide(requireContext()).settings.wifiConnectionMode == WifiLauncherMode.NATIVE) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - dbLastManualWifiTap < 3_000L) {
+                com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Wireless: duplicate manual request ignored")
+                return
+            }
+            dbLastManualWifiTap = now
+        }
+''', 1)
     path.write_text(source, encoding="utf-8")
 
 if __name__ == "__main__":
