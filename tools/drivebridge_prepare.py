@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.2.0-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>2')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.2.1-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>3')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -87,11 +87,14 @@ object DriveBridgeDiagnostics {
 
     private fun report(ctx: Context): String = buildString {
         val settings = Settings(ctx)
-        appendLine("DriveBridge 0.2 — Wireless diagnostics")
+        appendLine("DriveBridge 0.2.1 — Wireless diagnostics")
         appendLine("Android " + Build.VERSION.RELEASE + " / API " + Build.VERSION.SDK_INT)
         appendLine("Wi-Fi: " + status { (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.isWifiEnabled })
         appendLine("Wi-Fi Direct: " + status { ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT) })
         appendLine("Bluetooth: " + status { (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter?.isEnabled })
+        appendLine("Paired Bluetooth devices: " + try {
+            (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter?.bondedDevices?.size?.toString() ?: "Unknown"
+        } catch (_: Exception) { "Unavailable / permission" })
         appendLine("5 GHz support: " + status { (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.is5GHzBandSupported })
         if (Build.VERSION.SDK_INT >= 31) {
             appendLine("Bluetooth connect permission: " + status { check(ctx, Manifest.permission.BLUETOOTH_CONNECT) })
@@ -169,6 +172,38 @@ def add_diagnostics(root):
             raise ValueError("Tracker anchor changed: " + anchor)
         source = source.replace(anchor, anchor + "\n        " + line, 1)
     tracker.write_text(source, encoding="utf-8")
+
+    native = base / "connection/wifi/modes/nativeaa/NativeAaHandshakeManager.kt"
+    source = native.read_text(encoding="utf-8")
+    diag = "com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record"
+    hooks = [
+        ('private fun noteWakeOutcome(mac: String, outcome: BluetoothWakePolicy.WakeOutcome) {',
+         '    ' + diag + '("Wake outcome: " + outcome.name)'),
+        ('private fun noteHandsFreePokeSkip(device: BluetoothDevice, reason: BluetoothWakePolicy.WakeReason) {',
+         '    ' + diag + '("Wake guard: " + reason.name)'),
+        ('private suspend fun pokeDevice(device: BluetoothDevice, holdMs: Long): BluetoothWakePolicy.WakeOutcome {',
+         '    ' + diag + '("Bluetooth wake started")'),
+        ('if (!BluetoothWakePolicy.mayPoke(bondReadingFor(device))) {',
+         '    ' + diag + '("Wake refused: phone not paired")'),
+        ('val profile = BluetoothWakePolicy.profileName(uuid)',
+         diag + '("RFCOMM target profile: " + profile)'),
+        ('AppLog.i("NativeAA: Successfully poked ${device.name} via $profile. Holding ${holdMs}ms...")',
+         diag + '("RFCOMM connected: " + profile)'),
+        ('noteDeadLinkFailure(device.address)',
+         diag + '("RFCOMM failure: " + e.javaClass.simpleName)'),
+        ('if (line != wakePlanLogged) {',
+         '    ' + diag + '("Wake plan: " + plan.order.size + " target(s), " + candidates.connectedOffered.size + " linked")'),
+        ('AppLog.e("NativeAA: radio [$radio] would not publish a Hands-Free record in $attempt attempts (${e.message}). Android Auto will not start wireless setup against a head unit with no hands-free profile.", e)',
+         diag + '("Hands-Free service registration failed")'),
+    ]
+    for anchor, line in hooks:
+        if source.count(anchor) != 1:
+            raise ValueError("Native diagnostic anchor changed: " + anchor)
+        source = source.replace(anchor, anchor + "\n        " + line, 1)
+    source = source.replace('return adapter.listenUsingRfcommWithServiceRecord("Hands-Free Unit", HFP_UUID)',
+        'return adapter.listenUsingRfcommWithServiceRecord("Hands-Free Unit", HFP_UUID).also { ' + diag + '("Hands-Free service registered") }', 1)
+    native.write_text(source, encoding="utf-8")
+
     home = base / "main/HomeFragment.kt"
     source = home.read_text(encoding="utf-8")
     anchor = "        setupListeners()\n"
