@@ -1,10 +1,10 @@
-name: DriveBridge 0.1 - debug APK
+name: DriveBridge - signed APK and OTA
 on:
   push:
     branches: [main]
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -12,6 +12,8 @@ jobs:
     steps:
       - name: Checkout build overlay
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Checkout pinned stable receiver
         uses: actions/checkout@v5
         with:
@@ -46,21 +48,59 @@ jobs:
       - name: Compile receiver
         working-directory: receiver
         run: bash gradlew --no-daemon :app:assembleGithubDebug
-      - name: Archive corresponding modified source and original licensing
+      - name: Sign APK with permanent key
+        id: sign
+        shell: bash
+        env:
+          SIGNING_SECRET: ${{ secrets.DRIVEBRIDGE_SIGNING }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SIGNING_SECRET" ]]; then
+            echo "::warning::DRIVEBRIDGE_SIGNING is not configured; no signed release will be published."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          umask 077
+          KS="$RUNNER_TEMP/drivebridge.p12"
+          trap 'rm -f "$KS"' EXIT
+          export KS_PASS="${SIGNING_SECRET%%:*}"
+          echo "::add-mask::$KS_PASS"
+          printf '%s' "${SIGNING_SECRET#*:}" | base64 --decode > "$KS"
+          unset SIGNING_SECRET
+          APK="$(find receiver/app/build/outputs/apk/github/debug -name '*.apk' -print -quit)"
+          test -f "$APK"
+          VERSION="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' receiver/app/build.gradle.kts | head -1)"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+[0-9]+)?$ ]]
+          APK_SIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)"
+          test -x "$APK_SIGNER"
+          mkdir -p dist
+          "$APK_SIGNER" sign --ks "$KS" --ks-type PKCS12 --ks-key-alias drivebridge --ks-pass env:KS_PASS --key-pass env:KS_PASS --out "dist/DriveBridge_$VERSION.apk" "$APK"
+          "$APK_SIGNER" verify --verbose --print-certs "dist/DriveBridge_$VERSION.apk"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Archive corresponding modified source
+        if: steps.sign.outputs.ready == 'true'
+        shell: bash
+        run: |
+          tar --exclude=.git --exclude=.gradle --exclude=build --exclude=.cxx -czf "dist/DriveBridge-source.tar.gz" -C receiver .
+      - name: Publish signed APK and corresponding source
+        if: steps.sign.outputs.ready == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.sign.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; not overwriting signed version."
+            exit 0
+          fi
+          gh release create "$TAG" "dist/DriveBridge_$VERSION.apk" dist/DriveBridge-source.tar.gz --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "DriveBridge $VERSION" --notes "Experimental Android Auto receiver. Signed with the permanent DriveBridge key. Corresponding modified source attached. Test while parked." --prerelease
+      - name: Upload signed artifacts
+        if: steps.sign.outputs.ready == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: DriveBridge-0.1-alpha01-source
-          include-hidden-files: true
-          path: |
-            receiver/**
-            !receiver/.git/**
-            !receiver/.gradle/**
-            !receiver/**/build/**
-            !receiver/**/.cxx/**
-          if-no-files-found: error
-      - name: Upload debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: DriveBridge-0.1-alpha01-debug
-          path: receiver/app/build/outputs/apk/github/debug/*.apk
+          name: DriveBridge-${{ steps.sign.outputs.version }}
+          path: dist/*
           if-no-files-found: error
