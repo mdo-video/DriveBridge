@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.12.0-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>17')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.13.0-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>18')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -44,6 +44,7 @@ def prepare(root):
     add_device_mode(root)
     polish_tablet_ui(root)
     add_video_telemetry(root)
+    add_dedicated_startup(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -1751,6 +1752,221 @@ def add_video_telemetry(root):
         )
 ''', 1)
     path.write_text(source, encoding="utf-8")
+
+
+STARTUP = r"""package com.andrerinas.openheadunit.drivebridge
+
+import android.app.Activity
+import android.app.KeyguardManager
+import android.content.Context
+import android.view.WindowManager
+import com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics
+import com.andrerinas.openheadunit.utils.CarLauncherManager
+
+/** Only the chosen Home may request dismissal, and only of a non-secure keyguard.
+ * Never changes the device credential, disables keyguard, wakes the panel or uses root. */
+class DriveBridgeStartup(private val activity: Activity) {
+    private val flag = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+    private var ownsFlag = false
+    private var generation = 0
+    private var pending = false
+    private var resumed = false
+
+    private fun manager(): KeyguardManager? = try {
+        activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    } catch (_: Exception) { null }
+
+    private fun eligible(km: KeyguardManager): Boolean = try {
+        DriveBridgeDeviceMode.autoDismiss(activity) &&
+            CarLauncherManager.isDefaultLauncher(activity) &&
+            !km.isKeyguardSecure && !km.isDeviceSecure && !km.isDeviceLocked &&
+            km.isKeyguardLocked && !activity.isFinishing && !activity.isDestroyed
+    } catch (_: Exception) { false }
+
+    fun prepare() {
+        val km = manager() ?: return
+        if (!eligible(km)) return
+        if ((activity.window.attributes.flags and flag) == 0) {
+            activity.window.addFlags(flag)
+            ownsFlag = true
+        }
+    }
+
+    fun resume() {
+        resumed = true
+        val km = manager() ?: return
+        if (!eligible(km)) { clearFlag(); return }
+        prepare()
+        if (pending) return
+        pending = true
+        val token = ++generation
+        val decor = activity.window.decorView
+        fun attempt(retry: Boolean) {
+            if (token != generation || !resumed || !eligible(km)) {
+                if (token == generation) finish()
+                return
+            }
+            try {
+                km.requestDismissKeyguard(activity, object : KeyguardManager.KeyguardDismissCallback() {
+                    override fun onDismissSucceeded() {
+                        if (token != generation) return
+                        DriveBridgeDiagnostics.record("Startup keyguard: dismissed")
+                        finish()
+                    }
+                    override fun onDismissCancelled() {
+                        if (token != generation) return
+                        DriveBridgeDiagnostics.record("Startup keyguard: cancelled")
+                        finish()
+                    }
+                    override fun onDismissError() {
+                        if (token != generation) return
+                        if (retry) decor.postDelayed({ attempt(false) }, 450L)
+                        else {
+                            DriveBridgeDiagnostics.record("Startup keyguard: refused by Android")
+                            finish()
+                        }
+                    }
+                })
+            } catch (_: Exception) {
+                if (token == generation) finish()
+            }
+        }
+        decor.post { attempt(true) }
+        decor.postDelayed({ if (token == generation) finish() }, 2500L)
+    }
+
+    private fun clearFlag() {
+        if (ownsFlag) activity.window.clearFlags(flag)
+        ownsFlag = false
+    }
+
+    private fun finish() {
+        generation++
+        pending = false
+        clearFlag()
+    }
+
+    fun pause() {
+        resumed = false
+        finish()
+    }
+}
+"""
+
+def add_dedicated_startup(root):
+    base = root / "app/src/main/java/com/andrerinas/openheadunit"
+    dest = base / "drivebridge"
+    (dest / "DriveBridgeStartup.kt").write_text(STARTUP, encoding="utf-8")
+
+    def once(source, old, new):
+        if source.count(old) != 1:
+            raise ValueError("Dedicated startup anchor changed: " + old)
+        return source.replace(old, new, 1)
+
+    p = dest / "DriveBridgeDeviceMode.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, "object DriveBridgeDeviceMode {", '''object DriveBridgeDeviceMode {
+    fun autoDismiss(context: Context): Boolean =
+        context.getSharedPreferences("drivebridge_startup", Context.MODE_PRIVATE)
+            .getBoolean("dismiss_swipe", true)
+
+    fun setAutoDismiss(context: Context, enabled: Boolean) {
+        context.getSharedPreferences("drivebridge_startup", Context.MODE_PRIVATE)
+            .edit().putBoolean("dismiss_swipe", enabled).apply()
+    }
+''')
+    p.write_text(source, encoding="utf-8")
+    p = dest / "DriveBridgeSettings.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, '        toggle(device, "Schermo intero",', '''        toggle(device, "Avvio senza scorrimento", "Solo se DriveBridge è la Home e il blocco non ha PIN, sequenza o password. EMUI può rifiutare.", DriveBridgeDeviceMode.autoDismiss(host)) {
+            DriveBridgeDeviceMode.setAutoDismiss(host, it)
+        }
+        toggle(device, "Schermo intero",''')
+    source = once(source, '        val performance = section("PRESTAZIONI VIDEO")', '''        val navigation = section("NAVIGAZIONE")
+        lateinit var gpsValue: TextView
+        fun gpsSummary(): String = if (settings.useGpsForNavigation) "Tablet" else "Smartphone"
+        gpsValue = row(navigation, "Sorgente GPS", gpsSummary()) {
+            var selected = if (settings.useGpsForNavigation) 1 else 0
+            AlertDialog.Builder(host).setTitle("Sorgente GPS")
+                .setSingleChoiceItems(arrayOf("Smartphone (consigliato per Huawei T5)", "Tablet"), selected) { _, which -> selected = which }
+                .setNegativeButton("Annulla", null)
+                .setPositiveButton("Applica") { _, _ ->
+                    settings.useGpsForNavigation = selected == 1
+                    gpsValue.text = gpsSummary()
+                    android.widget.Toast.makeText(host, "GPS salvato: valido dalla prossima connessione", android.widget.Toast.LENGTH_LONG).show()
+                }.show()
+        }
+        navigation.full(text("Se Waze o Maps non trovano il GPS, prova lo smartphone. Non modifica i permessi di localizzazione.", 12f, muted), 8)
+        val performance = section("PRESTAZIONI VIDEO")''')
+    p.write_text(source, encoding="utf-8")
+
+    for relative, create, resume in (
+        ("main/MainActivity.kt", "        applyTurnScreenOn(intent)\n        logLaunchSource()", "        super.onResume()\n        SettingsActivity.onMainScreenResumed()"),
+        ("aap/AapProjectionActivity.kt", "        applyShowOverLockScreen()\n        applyTurnScreenOn(intent)", "        applyShowOverLockScreen()\n        refreshLockedInput(\"resume\")"),
+    ):
+        p = base / relative
+        source = p.read_text(encoding="utf-8")
+        source = once(source, "    override fun onCreate(savedInstanceState: Bundle?) {", '''    private val dbStartup by lazy {
+        com.andrerinas.openheadunit.drivebridge.DriveBridgeStartup(this)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {''')
+        if relative.startswith("main/"):
+            source = once(source, create, "        dbStartup.prepare()\n" + create)
+            source = once(source, resume, resume + "\n        dbStartup.resume()")
+        else:
+            source = once(source, create, "        applyShowOverLockScreen()\n        dbStartup.prepare()\n        applyTurnScreenOn(intent)")
+            source = once(source, resume, "        applyShowOverLockScreen()\n        dbStartup.resume()\n        refreshLockedInput(\"resume\")")
+        source = once(source, "    override fun onPause() {", "    override fun onPause() {\n        dbStartup.pause()")
+        # A reordered projection may receive a new intent without a new Activity.
+        anchor = "        super.onNewIntent(intent)"
+        source = once(source, anchor, anchor + "\n        dbStartup.prepare()")
+        p.write_text(source, encoding="utf-8")
+
+    p = base / "main/MainActivity.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, "            val targetTotalDuration = 1200L", "            val targetTotalDuration = 1800L")
+    source = once(source, "            val actualDelay = (targetTotalDuration - elapsedSinceStart).coerceAtLeast(0L)",
+        "            val actualDelay = (targetTotalDuration - elapsedSinceStart).coerceAtLeast(0L)")
+    source = once(source, "        lifecycleScope.launch(Dispatchers.Main) {\n            if (delayMs > 0) {", '''        val group = overlay as? android.view.ViewGroup
+        val content = group?.getChildAt(0) as? android.view.ViewGroup
+        if (delayMs >= 450L && overlay.visibility == View.VISIBLE) {
+            content?.getChildAt(0)?.let { logo ->
+                logo.alpha = 0.45f
+                logo.scaleX = 0.86f
+                logo.scaleY = 0.86f
+                logo.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(380L).start()
+                ((logo as? android.widget.ImageView)?.drawable as? android.graphics.drawable.Animatable)?.start()
+            }
+            for (i in 1..2) content?.getChildAt(i)?.let { label ->
+                label.alpha = 0f
+                label.translationY = 8f * resources.displayMetrics.density
+                label.animate().alpha(1f).translationY(0f).setStartDelay(i * 90L).setDuration(280L).start()
+            }
+        }
+        lifecycleScope.launch(Dispatchers.Main) {
+            if (delayMs > 0) {''')
+    # Preserve the no-splash path when projection is already connected.
+    source = once(source, '        } else if (savedInstanceState == null) {\n            val elapsedSinceStart', '        } else if (savedInstanceState == null && !App.provide(this).commManager.isConnected) {\n            val elapsedSinceStart')
+    p.write_text(source, encoding="utf-8")
+
+    res = root / "app/src/main/res"
+    logo = (res / "drawable/ic_drivebridge_mark.xml").read_text(encoding="utf-8")
+    logo = once(logo, '<path android:strokeColor="#95D8B3"', '<path android:name="wireless" android:strokeColor="#95D8B3"')
+    (res / "drawable/ic_drivebridge_mark.xml").write_text(logo, encoding="utf-8")
+    (res / "animator").mkdir(exist_ok=True)
+    (res / "animator/db_wireless_reveal.xml").write_text(
+        '<objectAnimator xmlns:android="http://schemas.android.com/apk/res/android" android:propertyName="trimPathEnd" android:valueFrom="0" android:valueTo="1" android:valueType="floatType" android:duration="550" android:startOffset="100"/>', encoding="utf-8")
+    (res / "drawable/ic_db_startup_animated.xml").write_text(
+        '<animated-vector xmlns:android="http://schemas.android.com/apk/res/android" android:drawable="@drawable/ic_drivebridge_mark"><target android:name="wireless" android:animation="@animator/db_wireless_reveal"/></animated-vector>', encoding="utf-8")
+    p = res / "layout/activity_main.xml"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, 'android:src="@drawable/ic_drivebridge_mark"', 'android:src="@drawable/ic_db_startup_animated"')
+    p.write_text(source, encoding="utf-8")
+    p = base / "aap/AapService.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, '.setContentTitle("Open Headunit")', '.setContentTitle(getString(R.string.app_name))')
+    p.write_text(source, encoding="utf-8")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
