@@ -11,34 +11,38 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout build overlay
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
       - name: Checkout pinned stable receiver
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: andreknieriem/open-headunit
           ref: 5bc893a9c2abf39511f390d49fc55606024761f1
           path: receiver
           persist-credentials: false
           lfs: true
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
       - name: Apply DriveBridge identity
         run: python3 tools/drivebridge_prepare.py receiver
-      - name: Set up Android SDK command-line tools
-        uses: android-actions/setup-android@v3
       - name: Install Android SDK and native toolchain
         shell: bash
         run: |
           set -euo pipefail
-          SDKMANAGER="$(command -v sdkmanager || true)"
-          if [[ -z "$SDKMANAGER" ]]; then
-            SDKMANAGER="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/cmdline-tools/latest/bin/sdkmanager"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)"
           fi
           test -x "$SDKMANAGER"
-          "$SDKMANAGER" --version
-          "$SDKMANAGER" 'platforms;android-36' 'ndk;29.0.14206865' 'cmake;3.22.1'
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --version
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" 'platforms;android-36' 'ndk;29.0.14206865' 'cmake;3.22.1'
+          test -d "$SDK_ROOT/ndk/29.0.14206865"
+          test -x "$SDK_ROOT/cmake/3.22.1/bin/cmake"
       - name: Compile receiver
         working-directory: receiver
         run: bash gradlew --no-daemon :app:assembleGithubDebug
