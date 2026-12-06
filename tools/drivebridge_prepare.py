@@ -51,6 +51,7 @@ def prepare(root):
     repair_api26_display_wake(root)
     add_timed_power_sequence(root)
     isolate_power_intro_wireless(root)
+    hide_home_after_intro(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -3021,6 +3022,62 @@ def isolate_power_intro_wireless(root):
     override fun onPause() {
         resumed = false''')
     p.write_text(source, encoding="utf-8")
+
+def hide_home_after_intro(root):
+    base = root / "app/src/main/java/com/andrerinas/openheadunit"
+
+    def edit(path, old, new):
+        source = path.read_text(encoding="utf-8")
+        if source.count(old) != 1:
+            raise ValueError(f"Unexpected handoff anchor in {path.name}: {old}")
+        path.write_text(source.replace(old, new), encoding="utf-8")
+
+    service = base / "aap/AapService.kt"
+    edit(service, "                    dbSequenceJob = null\n                    dbFinishTimedSequence(true)",
+         "                    MainActivity.waitingAfterPowerIntro = dbSequenceVideoDone && isExternalPowerPresent()\n"
+         "                    dbSequenceJob = null\n                    dbFinishTimedSequence(true)")
+    edit(service, "        if (!dbPowerSequenceActive()) return\n        dbSequenceToken = -1L",
+         "        if (!showProjection) MainActivity.waitingAfterPowerIntro = false\n"
+         "        if (!dbPowerSequenceActive()) return\n        dbSequenceToken = -1L")
+    main = base / "main/MainActivity.kt"
+    edit(main, "    companion object {", "    companion object {\n        @Volatile var waitingAfterPowerIntro = false")
+    edit(main, "    override fun onResume() {\n        super.onResume()", '''    private var powerWaitCover: View? = null
+
+    private fun updatePowerWaitCover() {
+        if (!waitingAfterPowerIntro) {
+            powerWaitCover?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+            powerWaitCover = null
+            return
+        }
+        if (powerWaitCover != null) return
+        // Keep the receiver's connection callbacks running underneath the waiting screen.
+        val cover = View(this).apply {
+            setBackgroundColor(android.graphics.Color.BLACK)
+            isClickable = true
+            contentDescription = "DriveBridge"
+            setOnLongClickListener {
+                waitingAfterPowerIntro = false
+                updatePowerWaitCover()
+                true
+            }
+        }
+        powerWaitCover = cover
+        (window.decorView as android.view.ViewGroup).addView(cover, -1, -1)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updatePowerWaitCover()''')
+    edit(main, "        super.onNewIntent(intent)\n        dbStartup.prepare()", '''        super.onNewIntent(intent)
+        if (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            waitingAfterPowerIntro = false
+        }
+        updatePowerWaitCover()
+        dbStartup.prepare()''')
+    projection = base / "aap/AapProjectionActivity.kt"
+    edit(projection, "    override fun onResume() {\n        super.onResume()",
+         "    override fun onResume() {\n        super.onResume()\n"
+         "        com.andrerinas.openheadunit.main.MainActivity.waitingAfterPowerIntro = false")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
