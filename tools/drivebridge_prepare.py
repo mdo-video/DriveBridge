@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.9.2-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>13')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.10.0-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>14')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -41,6 +41,7 @@ def prepare(root):
     add_compatibility_guidance(root)
     add_listener_diagnostics(root)
     add_wireless_recovery(root)
+    add_device_mode(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -95,7 +96,7 @@ object DriveBridgeDiagnostics {
 
     private fun report(ctx: Context): String = buildString {
         val settings = Settings(ctx)
-        appendLine("DriveBridge 0.9.2 — Wireless diagnostics")
+        appendLine("DriveBridge " + com.andrerinas.openheadunit.BuildConfig.VERSION_NAME + " — Wireless diagnostics")
         appendLine("Android " + Build.VERSION.RELEASE + " / API " + Build.VERSION.SDK_INT)
         appendLine("Supported ABIs: " + Build.SUPPORTED_ABIS.joinToString())
         appendLine("Process architecture: " + (if (android.os.Process.is64Bit()) "64-bit" else "32-bit"))
@@ -1447,6 +1448,195 @@ def add_wireless_recovery(root):
         }
 ''', 1)
     path.write_text(source, encoding="utf-8")
+
+
+DEVICE_MODE = r"""package com.andrerinas.openheadunit.drivebridge
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import com.andrerinas.openheadunit.utils.CarLauncherManager
+import com.andrerinas.openheadunit.utils.Settings
+
+/** Optional Home role, not device-owner kiosk mode. Never disables the stock launcher. */
+object DriveBridgeDeviceMode {
+    fun active(context: Context): Boolean =
+        Settings(context).enableCarLauncher || CarLauncherManager.isDefaultLauncher(context)
+
+    fun label(context: Context): String = when {
+        CarLauncherManager.isDefaultLauncher(context) -> "Attiva · DriveBridge è la Home"
+        CarLauncherManager.isLauncherEnabled(context) -> "Pronta · seleziona DriveBridge come Home"
+        else -> "Disattivata · usa Android normalmente"
+    }
+
+    private fun toast(context: Context, text: String) {
+        Toast.makeText(context, text, Toast.LENGTH_LONG).show()
+    }
+
+    private fun launch(context: Context, intent: Intent): Boolean = try {
+        context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    } catch (_: Exception) { false }
+
+    fun openAndroidSettings(context: Context): Boolean {
+        if (launch(context, Intent(android.provider.Settings.ACTION_SETTINGS))) return true
+        // EMUI 8 may not resolve ACTION_SETTINGS.
+        if (launch(context, Intent().setComponent(ComponentName("com.android.settings",
+                "com.android.settings.HWSettings")))) return true
+        toast(context, "Apri Impostazioni dal menu applicazioni o dalla barra di stato.")
+        return false
+    }
+
+    fun openHomeSettings(context: Context): Boolean {
+        if (launch(context, Intent(android.provider.Settings.ACTION_HOME_SETTINGS))) return true
+        toast(context, "Cerca App predefinite → Launcher / Home nelle impostazioni Android.")
+        return openAndroidSettings(context)
+    }
+
+    fun enable(context: Context): Boolean {
+        val settings = Settings(context)
+        CarLauncherManager.setLauncherEnabled(context, true)
+        if (!CarLauncherManager.isLauncherEnabled(context)) {
+            toast(context, "Android non ha consentito l'attivazione del launcher.")
+            return false
+        }
+        settings.enableCarLauncher = true
+        settings.commit()
+        return true
+    }
+
+    fun disable(context: Context): Boolean {
+        // Removing the optional alias releases Home; the other launchers are untouched.
+        val settings = Settings(context)
+        settings.enableCarLauncher = false
+        settings.commit()
+        CarLauncherManager.setLauncherEnabled(context, false)
+        if (CarLauncherManager.isLauncherEnabled(context)) {
+            settings.enableCarLauncher = true
+            settings.commit()
+            toast(context, "Disattivazione non riuscita: cambia Home nelle impostazioni Android.")
+            return false
+        }
+        toast(context, "Modalità dedicata disattivata. Premi Home per scegliere il launcher Android.")
+        return true
+    }
+
+    fun showApps(context: Context) {
+        val pm = context.packageManager
+        val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = pm.queryIntentActivities(query, 0)
+            .filter { it.activityInfo.exported && it.activityInfo.enabled &&
+                it.activityInfo.packageName != context.packageName }
+            .distinctBy { it.activityInfo.packageName + "/" + it.activityInfo.name }
+            .sortedBy { it.loadLabel(pm).toString().lowercase(java.util.Locale.getDefault()) }
+        if (apps.isEmpty()) {
+            toast(context, "Nessuna altra applicazione disponibile.")
+            return
+        }
+        val labels = apps.map { it.loadLabel(pm).toString() }.toTypedArray()
+        AlertDialog.Builder(context)
+            .setTitle("Applicazioni Android · solo da fermo")
+            .setItems(labels) { _, index ->
+                val info = apps[index].activityInfo
+                val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                    .setComponent(ComponentName(info.packageName, info.name))
+                if (!launch(context, intent)) toast(context, "Impossibile aprire l'applicazione.")
+            }.setNegativeButton("Chiudi", null).show()
+    }
+}
+"""
+
+def add_device_mode(root):
+    base = root / "app/src/main/java/com/andrerinas/openheadunit"
+    dest = base / "drivebridge"
+    (dest / "DriveBridgeDeviceMode.kt").write_text(DEVICE_MODE, encoding="utf-8")
+    settings = dest / "DriveBridgeSettings.kt"
+    source = settings.read_text(encoding="utf-8")
+    anchor = "    private var grantStatus: TextView? = null"
+    if source.count(anchor) != 1:
+        raise ValueError("Device mode status anchor changed")
+    source = source.replace(anchor, "    private var homeModeStatus: TextView? = null\n" + anchor, 1)
+    anchor = "            grantStatus?.text = lockGrantLabel()"
+    if source.count(anchor) != 1:
+        raise ValueError("Device mode focus anchor changed")
+    source = source.replace(anchor, "            homeModeStatus?.text = DriveBridgeDeviceMode.label(host)\n" + anchor, 1)
+    anchor = '        val connection = section("CONNESSIONE")'
+    if source.count(anchor) != 1:
+        raise ValueError("Device mode section anchor changed")
+    source = source.replace(anchor, '''        val device = section("DRIVEBRIDGE OS")
+        homeModeStatus = row(device, "Modalità dispositivo dedicato", DriveBridgeDeviceMode.label(host)) {
+            val enabled = DriveBridgeDeviceMode.active(host)
+            val dialog = AlertDialog.Builder(host)
+                .setTitle("DriveBridge OS")
+                .setMessage(if (enabled)
+                    "DriveBridge può essere la schermata Home del tablet. Le altre app e il launcher originale restano installati."
+                    else "Attiva DriveBridge come candidato Home, poi selezionalo nelle impostazioni di Android. Il firmware non viene modificato.")
+                .setNegativeButton("Annulla", null)
+                .setPositiveButton(if (enabled) "Scegli Home" else "Attiva e scegli Home") { _, _ ->
+                    if (DriveBridgeDeviceMode.enable(host)) {
+                        homeModeStatus?.text = DriveBridgeDeviceMode.label(host)
+                        host.openSetup { DriveBridgeDeviceMode.openHomeSettings(host) }
+                    }
+                }
+            if (enabled) dialog.setNeutralButton("Disattiva") { _, _ ->
+                AlertDialog.Builder(host).setTitle("Torna ad Android")
+                    .setMessage("Disattiva la Home di DriveBridge. Nessuna app o impostazione di connessione verrà cancellata.")
+                    .setNegativeButton("Annulla", null)
+                    .setPositiveButton("Disattiva") { _, _ ->
+                        if (DriveBridgeDeviceMode.disable(host)) {
+                            homeModeStatus?.text = DriveBridgeDeviceMode.label(host)
+                            host.openSetup { DriveBridgeDeviceMode.openHomeSettings(host) }
+                        }
+                    }.show()
+            }
+            dialog.show()
+        }
+        toggle(device, "Schermo intero", "Nasconde le barre Android; scorri dal bordo per mostrarle.",
+            settings.fullscreenMode == com.andrerinas.openheadunit.utils.Settings.FullscreenMode.IMMERSIVE) {
+            settings.fullscreenMode = if (it) com.andrerinas.openheadunit.utils.Settings.FullscreenMode.IMMERSIVE
+                else com.andrerinas.openheadunit.utils.Settings.FullscreenMode.NONE
+            host.recreate()
+        }
+        row(device, "Impostazioni Android", "Wi-Fi, Bluetooth, luminosità, app predefinite") {
+            host.openSetup { DriveBridgeDeviceMode.openAndroidSettings(host) }
+        }
+        device.full(text("Non è una modalità kiosk: le altre app restano accessibili. Dopo un riavvio può essere necessario sbloccare il tablet.", 12f, muted), 8)
+''' + anchor, 1)
+    # The boot receiver reads device-protected preferences, not only the ordinary store.
+    for prop, sync in (("autoStartOnBoot", "syncAutoStartOnBootToDeviceStorage"),
+                       ("autoStartOnScreenOn", "syncAutoStartOnScreenOnToDeviceStorage")):
+        anchor = "            settings." + prop + " = it"
+        if source.count(anchor) != 1:
+            raise ValueError("Boot preference anchor changed: " + prop)
+        source = source.replace(anchor, anchor + "\n            com.andrerinas.openheadunit.utils.Settings." + sync + "(host, it)", 1)
+    settings.write_text(source, encoding="utf-8")
+    home = dest / "DriveBridgeHome.kt"
+    source = home.read_text(encoding="utf-8")
+    anchor = "    private val projection: MaterialButton"
+    if source.count(anchor) != 1:
+        raise ValueError("Device home field anchor changed")
+    source = source.replace(anchor, anchor + "\n    private var deviceAction: MaterialButton? = null", 1)
+    anchor = "            footer.addView(button, LinearLayout.LayoutParams(0, -2, 1f)"
+    if source.count(anchor) != 1:
+        raise ValueError("Device home footer anchor changed")
+    source = source.replace(anchor, '''            if (index == items.lastIndex) {
+                deviceAction = button
+                button.text = if (DriveBridgeDeviceMode.active(context)) "App" else "Esci"
+                button.setOnClickListener {
+                    if (DriveBridgeDeviceMode.active(context)) DriveBridgeDeviceMode.showApps(context)
+                    else onExit()
+                }
+            }
+''' + anchor, 1)
+    anchor = "        val active = decision.status == HomePrimaryPolicy.Status.ACTIVE_SESSION"
+    if source.count(anchor) != 1:
+        raise ValueError("Device home render anchor changed")
+    source = source.replace(anchor, '        deviceAction?.text = if (settings.isCarLauncherActive) "App" else "Esci"\n' + anchor, 1)
+    home.write_text(source, encoding="utf-8")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
