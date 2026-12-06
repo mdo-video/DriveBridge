@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.9.0-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>11')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.9.1-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>12')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -39,6 +39,7 @@ def prepare(root):
     add_simple_settings(root)
     add_power_diagnostics(root)
     add_compatibility_guidance(root)
+    add_listener_diagnostics(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -93,7 +94,7 @@ object DriveBridgeDiagnostics {
 
     private fun report(ctx: Context): String = buildString {
         val settings = Settings(ctx)
-        appendLine("DriveBridge 0.9 — Wireless diagnostics")
+        appendLine("DriveBridge 0.9.1 — Wireless diagnostics")
         appendLine("Android " + Build.VERSION.RELEASE + " / API " + Build.VERSION.SDK_INT)
         appendLine("Supported ABIs: " + Build.SUPPORTED_ABIS.joinToString())
         appendLine("Process architecture: " + (if (android.os.Process.is64Bit()) "64-bit" else "32-bit"))
@@ -136,7 +137,16 @@ object DriveBridgeDiagnostics {
         appendLine("Wireless mode: " + settings.wifiConnectionMode)
         appendLine("Native network: " + settings.nativeApStrategy)
         appendLine("Recommended native network: " + com.andrerinas.openheadunit.drivebridge.ConnectionProfile.recommended(ctx))
-        appendLine("Connection state: " + com.andrerinas.openheadunit.App.provide(ctx).commManager.connectionState.value.javaClass.simpleName)
+        val state = com.andrerinas.openheadunit.App.provide(ctx).commManager.connectionState.value
+        appendLine("Connection state: " + when (state) {
+            is CommManager.ConnectionState.Disconnected -> "DISCONNECTED (" + state.reason.name + ", ended by " + state.endedBy.name + ")"
+            is CommManager.ConnectionState.Connecting -> "CONNECTING"
+            is CommManager.ConnectionState.Connected -> "CONNECTED"
+            is CommManager.ConnectionState.StartingTransport -> "STARTING_TRANSPORT"
+            is CommManager.ConnectionState.HandshakeComplete -> "HANDSHAKE_COMPLETE"
+            is CommManager.ConnectionState.TransportStarted -> "TRANSPORT_STARTED"
+            else -> "OTHER"
+        })
         appendLine("Last native projection transport: " + (com.andrerinas.openheadunit.drivebridge.ConnectionProfile.lastNative(ctx)?.name ?: "not recorded"))
         appendLine("Bluetooth driver selection: " + settings.nativeDriverSelectionMode)
         appendLine("Current stage: " + (ConnectionStageTracker.stage.value?.name ?: "IDLE"))
@@ -731,8 +741,10 @@ class DriveBridgeHome(
             settings.wifiConnectionMode == com.andrerinas.openheadunit.connection.wifi.WifiLauncherMode.NATIVE
         val wifiOff = nativeWifi && direct && ConnectionProfile.wifiEnabled(context) == false
         val phase = decision.stage?.takeIf { nativeWifi && !active && decision.primary == HomePrimaryPolicy.Connection.WIFI &&
-            it in setOf(ConnectionStage.CREATING_NETWORK, ConnectionStage.PHONE_ANSWERED, ConnectionStage.SENDING_CREDENTIALS, ConnectionStage.PHONE_JOINING) }
-        lastHint = if (direct)
+            it in setOf(ConnectionStage.CREATING_NETWORK, ConnectionStage.WAKING_PHONE, ConnectionStage.PHONE_ANSWERED, ConnectionStage.SENDING_CREDENTIALS, ConnectionStage.PHONE_JOINING) }
+        lastHint = if (phase == ConnectionStage.WAKING_PHONE)
+            "Il telefono non ha ancora aperto il canale Android Auto. Controlla che il wireless sia abilitato sul telefono e che non sia collegato a un’altra auto."
+            else if (direct)
             "Connessione lenta? Verifica il Wi-Fi del telefono e del tablet. Se non riesce, annulla e prova Hotspot nelle impostazioni."
             else "Connessione lenta? Se non riesce, annulla e prova Wi-Fi Direct nelle impostazioni."
         if (phase != timedStage) {
@@ -1300,6 +1312,36 @@ def add_compatibility_guidance(root):
             return
         }
 ''', 1)
+    path.write_text(source, encoding="utf-8")
+
+
+def add_listener_diagnostics(root):
+    path = root / "app/src/main/java/com/andrerinas/openheadunit/connection/wifi/modes/nativeaa/NativeAaHandshakeManager.kt"
+    source = path.read_text(encoding="utf-8")
+    diag = "com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record"
+    # Restrict modifications to the Android RFCOMM accept loop; no changes to gate or retry policy.
+    start = source.index("    private fun launchAaAcceptLoop(")
+    end = source.index("    private fun registerBtStateReceiver()", start)
+    loop = source[start:end]
+    hooks = {
+        "                val server = listenOnAaUuid(adapter)": 'AA RFCOMM listener ready',
+        "                            if (serviceName == null) {": 'AA RFCOMM incoming (new peer attempt)',
+        "                        val link = BluetoothSocketLink(socket, radioName)": 'AA RFCOMM gate accepted',
+        "                        if (refuseWhileBackedOff(link)) continue": 'AA RFCOMM handshake allowed',
+        "                        AppLog.e(\"NativeAA: $label error$suffix: ${e.message}\", e)": 'AA RFCOMM listener failed',
+    }
+    # Log the new peer event inside the existing anti-spam gate, not on every repeated dial.
+    for anchor, event in hooks.items():
+        if anchor == "                            if (serviceName == null) {":
+            insertion = "                            " + diag + '("' + event + '")\n'
+            if loop.count(anchor) != 1:
+                raise ValueError("AA diagnostic anchor changed: " + anchor)
+            loop = loop.replace(anchor, insertion + anchor, 1)
+        else:
+            if loop.count(anchor) != 1:
+                raise ValueError("AA diagnostic anchor changed: " + anchor)
+            loop = loop.replace(anchor, anchor + "\n                        " + diag + '("' + event + '")', 1)
+    source = source[:start] + loop + source[end:]
     path.write_text(source, encoding="utf-8")
 
 if __name__ == "__main__":
