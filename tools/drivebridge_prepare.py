@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.15.1-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>22')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.16.0-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>23')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -49,6 +49,7 @@ def prepare(root):
     improve_power_intro_trigger(root)
     add_delayed_power_wake(root)
     repair_api26_display_wake(root)
+    add_timed_power_sequence(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -2543,6 +2544,274 @@ def repair_api26_display_wake(root):
             dbOwnProjectionWakeFlag = false
         }
         clearTwoFingerTracking()''')
+    p.write_text(source, encoding="utf-8")
+
+
+def add_timed_power_sequence(root):
+    base = root / "app/src/main/java/com/andrerinas/openheadunit"
+    def once(source, old, new):
+        if source.count(old) != 1:
+            raise ValueError("Timed power sequence anchor changed: " + old)
+        return source.replace(old, new, 1)
+
+    # A separate, non-exported window can become visible over a non-secure
+    # keyguard without depending on Home's connection or loading lifecycle.
+    (base / "drivebridge/DriveBridgePowerIntroActivity.kt").write_text(r'''package com.andrerinas.openheadunit.drivebridge
+
+import android.app.Activity
+import android.graphics.Color
+import android.os.Bundle
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.VideoView
+import com.andrerinas.openheadunit.aap.AapService
+import com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics
+import com.andrerinas.openheadunit.main.MainActivity
+import com.andrerinas.openheadunit.utils.Settings
+import java.lang.ref.WeakReference
+
+class DriveBridgePowerIntroActivity : Activity() {
+    private var video: VideoView? = null
+    private var signalled = false
+    private var token = -1L
+
+    @Suppress("DEPRECATION")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        token = intent.getLongExtra("sequence_token", -1L)
+        if (AapService.instance?.dbPowerSequenceActive(token) != true ||
+            !DriveBridgeDeviceMode.shouldPlayPowerIntro(this)) {
+            signalEnd()
+            finish()
+            return
+        }
+        current = WeakReference(this)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+            WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+            View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val player = VideoView(this)
+        video = player
+        root.addView(player, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        setContentView(root)
+        player.setOnPreparedListener { mp ->
+            if (AapService.instance?.dbPowerSequenceActive(token) != true) {
+                finish()
+                return@setOnPreparedListener
+            }
+            mp.isLooping = false
+            mp.setVolume(0f, 0f)
+            DriveBridgeDiagnostics.record("Timed intro: prepared duration=" + mp.duration + "ms")
+        }
+        player.setOnInfoListener { _, what, _ ->
+            if (what == android.media.MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                MainActivity.markTimedPowerIntro()
+                DriveBridgeDiagnostics.record("Timed intro: first visible video frame")
+            }
+            false
+        }
+        player.setOnCompletionListener {
+            MainActivity.markTimedPowerIntro()
+            DriveBridgeDiagnostics.record("Timed intro: video completed")
+            signalEnd()
+        }
+        player.setOnErrorListener { _, _, _ ->
+            DriveBridgeDiagnostics.record("Timed intro: video error")
+            signalEnd()
+            true
+        }
+        try {
+            player.setVideoPath(Settings(this).loadingScreenMediaPath)
+            player.start()
+        } catch (_: Exception) { signalEnd() }
+        DriveBridgeDiagnostics.record("Timed intro: activity created")
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (AapService.instance?.dbPowerSequenceActive(token) != true) finish()
+    }
+
+    private fun signalEnd() {
+        if (signalled) return
+        signalled = true
+        AapService.instance?.dbPowerSequenceVideoEnded(token)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        AapService.instance?.dbCancelPowerSequenceByUser(token)
+        finish()
+    }
+
+    override fun onDestroy() {
+        try { video?.stopPlayback() } catch (_: Exception) {}
+        video = null
+        if (current?.get() === this) current = null
+        signalEnd()
+        super.onDestroy()
+    }
+
+    companion object {
+        private var current: WeakReference<DriveBridgePowerIntroActivity>? = null
+        fun close() { current?.get()?.finish() }
+    }
+}
+''', encoding="utf-8")
+    manifest = root / "app/src/main/AndroidManifest.xml"
+    source = manifest.read_text(encoding="utf-8")
+    source = once(source, '        <activity\n            android:name=".main.MainActivity"', '''        <activity
+            android:name=".drivebridge.DriveBridgePowerIntroActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity="it.mdovideo.drivebridge.powerintro"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
+
+        <activity
+            android:name=".main.MainActivity"''')
+    manifest.write_text(source, encoding="utf-8")
+
+    p = base / "aap/AapService.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, "    private var dbWakeCheckJob: Job? = null", '''    private var dbSequenceToken = -1L
+    private var dbSequenceMinimum = 0L
+    private var dbSequenceVideoDone = false
+    private var dbSequenceJob: Job? = null
+
+    fun dbPowerSequenceActive(token: Long = dbSequenceToken): Boolean =
+        token >= 0L && token == dbSequenceToken
+
+    fun dbPowerSequenceVideoEnded(token: Long) {
+        if (dbPowerSequenceActive(token)) dbSequenceVideoDone = true
+    }
+
+    fun dbCancelPowerSequenceByUser(token: Long) {
+        if (dbPowerSequenceActive(token)) dbFinishTimedSequence(true)
+    }
+
+    private fun dbFinishTimedSequence(showProjection: Boolean) {
+        if (!dbPowerSequenceActive()) return
+        dbSequenceToken = -1L
+        dbSequenceJob?.cancel()
+        dbSequenceJob = null
+        com.andrerinas.openheadunit.drivebridge.DriveBridgePowerIntroActivity.close()
+        if (!showProjection || !isExternalPowerPresent() || SettingsActivity.isVisible) return
+        com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Timed intro: releasing projection")
+        when (commManager.connectionState.value) {
+            is CommManager.ConnectionState.HandshakeComplete,
+            is CommManager.ConnectionState.TransportStarted ->
+                armProjectionRaiseDeadline(launchAapProjectionActivity())
+            else -> {
+                // Show the ordinary waiting home, never replay the intro.
+                launchMainActivityOnBoot()
+            }
+        }
+    }
+
+    private fun dbStartTimedIntro() {
+        if (!dbPowerSequenceActive()) return
+        if (!isExternalPowerPresent() ||
+            !com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.shouldPlayPowerIntro(this)) {
+            dbFinishTimedSequence(true)
+            return
+        }
+        val token = dbSequenceToken
+        dbSequenceMinimum = SystemClock.elapsedRealtime() + 10_000L
+        dbStartCheckedWake()
+        try {
+            startActivity(Intent(this, com.andrerinas.openheadunit.drivebridge.DriveBridgePowerIntroActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                putExtra("sequence_token", token)
+            })
+            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Timed intro: launching at display deadline")
+        } catch (e: Exception) {
+            dbSequenceVideoDone = true
+            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Timed intro: launch failed " + e.javaClass.simpleName)
+        }
+        dbSequenceJob = serviceScope.launch {
+            val hold = holdCpuFor(18_000L)
+            try {
+                val limit = dbSequenceMinimum + 5000L
+                while (dbPowerSequenceActive(token) &&
+                    SystemClock.elapsedRealtime() < limit &&
+                    (!dbSequenceVideoDone || SystemClock.elapsedRealtime() < dbSequenceMinimum)) {
+                    delay(100L)
+                }
+                if (dbPowerSequenceActive(token)) {
+                    // Clear the job before finishing so it cannot cancel itself.
+                    dbSequenceJob = null
+                    dbFinishTimedSequence(true)
+                }
+            } finally {
+                if (hold?.isHeld == true) hold.release()
+            }
+        }
+    }
+
+    private var dbWakeCheckJob: Job? = null''')
+    source = once(source, '''        dbDisplayWakeUntil = SystemClock.elapsedRealtime() + duration
+        com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power display: delaying wake by ${seconds}s")''', '''        dbDisplayWakeUntil = SystemClock.elapsedRealtime() + duration
+        if (com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.shouldPlayPowerIntro(this)) {
+            dbSequenceToken = SystemClock.elapsedRealtime()
+            dbSequenceVideoDone = false
+            dbSequenceMinimum = 0L
+        }
+        com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power display: delaying wake by ${seconds}s")''')
+    source = once(source, '''                    com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power display: delay elapsed")
+                    turnScreenOn("external power back")''', '''                    com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power display: delay elapsed")
+                    if (dbPowerSequenceActive()) dbStartTimedIntro()
+                    else turnScreenOn("external power back")''')
+    source = once(source, '''                    cancelDbDisplayWake()
+                    dbWakeCheckJob?.cancel()''', '''                    cancelDbDisplayWake()
+                    dbFinishTimedSequence(false)
+                    dbWakeCheckJob?.cancel()''')
+    source = once(source, '''        if (source == "external power back" && dbDisplayWakePending()) {''', '''        if (source == "external power back" && (dbDisplayWakePending() || dbPowerSequenceActive())) {''')
+    source = once(source, '''                    if (dbDisplayWakePending() && !isSessionUpOrForming()) {''', '''                    if (dbPowerSequenceActive()) {
+                        if (dbDisplayWakePending()) dbTryKeepDisplayDark()
+                    } else if (dbDisplayWakePending() && !isSessionUpOrForming()) {''')
+    source = once(source, '''    private fun launchAapProjectionActivity(allowNotificationFallback: Boolean = true): Boolean {
+        if (dbDisplayWakePending()''', '''    private fun launchAapProjectionActivity(allowNotificationFallback: Boolean = true): Boolean {
+        if (dbPowerSequenceActive()) {
+            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Timed intro: projection held until video ends")
+            return false
+        }
+        if (dbDisplayWakePending()''')
+    source = once(source, "    private fun launchMainActivityOnBoot() {", '''    private fun launchMainActivityOnBoot() {
+        if (dbPowerSequenceActive()) return''')
+    source = once(source, "    private fun launchMainActivityForBluetooth() {", '''    private fun launchMainActivityForBluetooth() {
+        if (dbPowerSequenceActive()) return''')
+    source = once(source, '''    override fun onDestroy() {
+        cancelDbDisplayWake()''', '''    override fun onDestroy() {
+        cancelDbDisplayWake()
+        dbFinishTimedSequence(false)''')
+    p.write_text(source, encoding="utf-8")
+
+    p = base / "main/MainActivity.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, "    private fun bringProjectionToFront() {", '''    private fun bringProjectionToFront() {
+        if (AapService.instance?.dbPowerSequenceActive() == true) return''')
+    source = once(source, "        fun consumePowerIntro(): Boolean {", '''        fun markTimedPowerIntro() {
+            dbPowerIntroPlayedAt = SystemClock.elapsedRealtime()
+        }
+
+        fun consumePowerIntro(): Boolean {''')
+    # A completed power-intro should not also play in Home's normal loading overlay.
+    source = once(source, "        if (dbPowerIntroActive && dbPowerIntroPlayedAt >= 0L) {", '''        if ((dbPowerIntroActive && dbPowerIntroPlayedAt >= 0L) ||
+            (dbPowerIntroPlayedAt >= 0L &&
+                SystemClock.elapsedRealtime() - dbPowerIntroPlayedAt in 0L..45_000L)) {''')
+    p.write_text(source, encoding="utf-8")
+
+    p = base / "AapBroadcastReceiver.kt"
+    source = p.read_text(encoding="utf-8")
+    source = once(source, "        } else if (intent.action == ProjectionActivityRequest.action){", '''        } else if (intent.action == ProjectionActivityRequest.action){
+            if (com.andrerinas.openheadunit.aap.AapService.instance?.dbPowerSequenceActive() == true) return''')
     p.write_text(source, encoding="utf-8")
 
 if __name__ == "__main__":
