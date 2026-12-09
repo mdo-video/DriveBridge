@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.16.2-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>25')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.16.3-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>26')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -51,6 +51,7 @@ def prepare(root):
     repair_api26_display_wake(root)
     add_timed_power_sequence(root)
     isolate_power_intro_wireless(root)
+    hide_home_after_intro(root)
     assert NEW_ID in gradle.read_text(encoding="utf-8")
     print("DriveBridge identity applied; original receiver protocol preserved.")
 
@@ -2967,11 +2968,23 @@ def isolate_power_intro_wireless(root):
     private var dbSequenceToken = -1L''')
     source = once(source, "    private fun startWirelessForSettings() {", '''    private fun startWirelessForSettings() {
         // On this tablet a radio bring-up coincided with the intro Activity being
-        // paused. Do not start a new radio attempt during the parked-return sequence.
-        // Preserve the existing request and execute it exactly once at release.
+        // paused. Start it after the intro is already on screen, so Wi-Fi Direct can
+        // handshake while the FIAT clip plays. Never run it twice.
         if (dbPowerSequenceActive()) {
+            if (dbSequenceWirelessPending) return
             dbSequenceWirelessPending = true
-            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Timed intro: wireless rearm queued")
+            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Timed intro: wireless rearm scheduled during intro")
+            serviceScope.launch {
+                delay(1500L)
+                if (!dbPowerSequenceActive()) return@launch
+                if (!isExternalPowerPresent() || commManager.isConnected || SettingsActivity.isVisible) return@launch
+                dbSequenceWirelessPending = false
+                com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Timed intro: starting wireless rearm during intro")
+                releaseParkedHct()
+                Settings.clearBootLoopState(this@AapService)
+                wifiLauncherManager.liftUserCancel("a wireless setting was saved")
+                wifiLauncherManager.setActiveFromSettings()
+            }
             return
         }''')
     source = once(source, '''        dbSequenceToken = -1L
@@ -3021,6 +3034,62 @@ def isolate_power_intro_wireless(root):
     override fun onPause() {
         resumed = false''')
     p.write_text(source, encoding="utf-8")
+
+def hide_home_after_intro(root):
+    base = root / "app/src/main/java/com/andrerinas/openheadunit"
+
+    def edit(path, old, new):
+        source = path.read_text(encoding="utf-8")
+        if source.count(old) != 1:
+            raise ValueError(f"Unexpected handoff anchor in {path.name}: {old}")
+        path.write_text(source.replace(old, new), encoding="utf-8")
+
+    service = base / "aap/AapService.kt"
+    edit(service, "                    dbSequenceJob = null\n                    dbFinishTimedSequence(true)",
+         "                    MainActivity.waitingAfterPowerIntro = dbSequenceVideoDone && isExternalPowerPresent()\n"
+         "                    dbSequenceJob = null\n                    dbFinishTimedSequence(true)")
+    edit(service, "        if (!dbPowerSequenceActive()) return\n        dbSequenceToken = -1L",
+         "        if (!showProjection) MainActivity.waitingAfterPowerIntro = false\n"
+         "        if (!dbPowerSequenceActive()) return\n        dbSequenceToken = -1L")
+    main = base / "main/MainActivity.kt"
+    edit(main, "    companion object {", "    companion object {\n        @Volatile var waitingAfterPowerIntro = false")
+    edit(main, "    override fun onResume() {\n        super.onResume()", '''    private var powerWaitCover: View? = null
+
+    private fun updatePowerWaitCover() {
+        if (!waitingAfterPowerIntro) {
+            powerWaitCover?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+            powerWaitCover = null
+            return
+        }
+        if (powerWaitCover != null) return
+        // Keep the receiver's connection callbacks running underneath the waiting screen.
+        val cover = View(this).apply {
+            setBackgroundColor(android.graphics.Color.BLACK)
+            isClickable = true
+            contentDescription = "DriveBridge"
+            setOnLongClickListener {
+                waitingAfterPowerIntro = false
+                updatePowerWaitCover()
+                true
+            }
+        }
+        powerWaitCover = cover
+        (window.decorView as android.view.ViewGroup).addView(cover, -1, -1)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updatePowerWaitCover()''')
+    edit(main, "        super.onNewIntent(intent)\n        dbStartup.prepare()", '''        super.onNewIntent(intent)
+        if (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            waitingAfterPowerIntro = false
+        }
+        updatePowerWaitCover()
+        dbStartup.prepare()''')
+    projection = base / "aap/AapProjectionActivity.kt"
+    edit(projection, "    override fun onResume() {\n        super.onResume()",
+         "    override fun onResume() {\n        super.onResume()\n"
+         "        com.andrerinas.openheadunit.main.MainActivity.waitingAfterPowerIntro = false")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
