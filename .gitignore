@@ -1,0 +1,4 @@
+__pycache__/
+*.py[cod]
+*.pyo
+capture_power_return.ps1
