@@ -18,7 +18,7 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.16.3-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.16.4-alpha01"')
     source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>27')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
@@ -2064,6 +2064,12 @@ def add_power_return_intro(root):
     source = once(source, "    private fun handleLaunchIntent(intent: Intent?) {\n        if (intent == null) return", '''    private fun handleLaunchIntent(intent: Intent?) {
         if (intent == null) return
         if (intent.getStringExtra(EXTRA_LAUNCH_SOURCE) == LAUNCH_SOURCE_POWER_INTRO) {
+            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power intro: Home received request")
+            // Dedicated mode: keep screen black (no app UI) while waiting for AA.
+            if (!App.provide(this).commManager.isConnected) {
+                waitingAfterPowerIntro = true
+                updatePowerWaitCover()
+            }
             // The service owns the reconnection. This indicator only covers the waiting period.
             if (!App.provide(this).commManager.isConnected &&
                 com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.shouldPlayPowerIntro(this)) {
@@ -2212,12 +2218,7 @@ def improve_power_intro_trigger(root):
     p = base / "main/MainActivity.kt"
     source = p.read_text(encoding="utf-8")
     source = once(source, '        if (intent.getStringExtra(EXTRA_LAUNCH_SOURCE) == LAUNCH_SOURCE_POWER_INTRO) {', '''        if (intent.getStringExtra(EXTRA_LAUNCH_SOURCE) == LAUNCH_SOURCE_POWER_INTRO) {
-            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power intro: Home received request")
-            // Dedicated mode: keep screen black (no app UI) while waiting for AA.
-            if (!App.provide(this).commManager.isConnected) {
-                waitingAfterPowerIntro = true
-                updatePowerWaitCover()
-            }''')
+            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power intro: Home received request")''')
     # Android 8.0 has the legacy TURN_SCREEN_ON window flag instead of the API 27 method.
     # This is scoped to the explicit, non-secure power intro and released on pause.
     source = once(source, '    private fun applyTurnScreenOn(launchIntent: Intent?) {', '''    private var dbOwnWakeFlag = false
@@ -2844,17 +2845,8 @@ class DriveBridgePowerIntroActivity : Activity() {
         dbSequenceToken = -1L
         dbSequenceJob?.cancel()
         dbSequenceJob = null
-        val rearmWireless = dbSequenceWirelessPending
-        dbSequenceWirelessPending = false
         com.andrerinas.openheadunit.drivebridge.DriveBridgePowerIntroActivity.close()
-        if (!showProjection || !isExternalPowerPresent()) return
-        if (rearmWireless && !commManager.isConnected &&
-            App.provide(this).settings.externalPowerDisconnect &&
-            App.provide(this).settings.showsWifi()) {
-            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Timed intro: executing queued wireless rearm")
-            startWirelessForSettings()
-        }
-        if (SettingsActivity.isVisible) return
+        if (!showProjection || !isExternalPowerPresent() || SettingsActivity.isVisible) return
         com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Timed intro: releasing projection")
         when (commManager.connectionState.value) {
             is CommManager.ConnectionState.HandshakeComplete,
