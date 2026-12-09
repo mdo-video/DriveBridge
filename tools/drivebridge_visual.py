@@ -37,9 +37,9 @@ def apply_visual_handoff(root):
     # Attendi il completamento effettivo del video, non l'età dell'Activity.
     edit("aap/AapService.kt",
          """                val limit = dbSequenceMinimum + 5000L
-                 while (dbPowerSequenceActive(token) &&
-                     SystemClock.elapsedRealtime() < limit &&
-                     (!dbSequenceVideoDone || SystemClock.elapsedRealtime() < dbSequenceMinimum)) {""",
+                while (dbPowerSequenceActive(token) &&
+                    SystemClock.elapsedRealtime() < limit &&
+                    (!dbSequenceVideoDone || SystemClock.elapsedRealtime() < dbSequenceMinimum)) {""",
          """                // Playback completion, not Activity age, owns the visual handoff.
                  while (dbPowerSequenceActive(token) && !dbSequenceVideoDone) {""")
 
@@ -91,12 +91,6 @@ def apply_visual_handoff(root):
          '                    com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power: disconnected")')
     edit("aap/AapService.kt", "    override fun onDestroy() {",
          f'    override fun onDestroy() {{\n        {cover}.hide("service destroyed")')
-
-    # Power disconnected: annulla anche la sequenza di attesa visiva.
-    edit("aap/AapService.kt",
-         "                    cancelDbDisplayWake()\n                    dbPowerLostAt = SystemClock.elapsedRealtime()",
-         f"                    cancelDbDisplayWake()\n                    {cover}.hide(\"power disconnected\")\n                    dbPowerLostAt = SystemClock.elapsedRealtime()")
-
 
 COVER = r'''package com.andrerinas.openheadunit.drivebridge
 
