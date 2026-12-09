@@ -43,18 +43,6 @@ def apply_visual_handoff(root):
          """                // Playback completion, not Activity age, owns the visual handoff.
                  while (dbPowerSequenceActive(token) && !dbSequenceVideoDone) {""")
 
-    # turnScreenOn: durante una sequenza di power intro attiva, non lanciare mai
-    # MainActivity/Home. Accendi solo lo schermo; la splash gestisce il primo piano.
-    edit("aap/AapService.kt",
-         '        val dbLegacyDark = source == "external power back" && dbCarWakeAllowed() &&',
-         f'''        // Dedicated mode: if a power intro sequence is active, never launch Home over it.
-        if (source == "external power back" && dbPowerSequenceActive()) {{
-            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power intro: wake during intro, no Home launch")
-            if (source == "external power back") dbStartCheckedWake() else ScreenPower.wakeBriefly(this)
-            return
-        }}
-        val dbLegacyDark = source == "external power back" && dbCarWakeAllowed() &&''')
-
     # dbFinishTimedSequence: mostra cover SOLO dopo onCompletion, durante il passaggio ad AA.
     edit("aap/AapService.kt",
          "        com.andrerinas.openheadunit.drivebridge.DriveBridgePowerIntroActivity.close()",
