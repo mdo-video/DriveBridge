@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.16.4-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>27')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.16.5-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>28')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -2206,6 +2206,17 @@ def improve_power_intro_trigger(root):
             if (dbLastIntroLaunch >= 0L && dbNow - dbLastIntroLaunch < 2500L) return
             dbLastIntroLaunch = dbNow
             com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power intro: requesting Home")
+            // Dedicated mode: launch FIAT splash directly (never flash MainActivity home).
+            MainActivity.waitingAfterPowerIntro = true
+            if (!dbPowerSequenceActive()) {
+                dbSequenceToken = SystemClock.elapsedRealtime()
+                dbSequenceWirelessPending = false
+                dbSequenceVideoDone = false
+                dbSequenceMinimum = 0L
+            }
+            if (source == "external power back") dbStartCheckedWake() else ScreenPower.wakeBriefly(this)
+            dbStartTimedIntro()
+            return
         } else if (source == "external power back") {
             com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record(
                 "Power intro: normal wake; " +
@@ -2341,9 +2352,28 @@ def add_delayed_power_wake(root):
 
     private fun dbBeginDisplayWakeDelay(parked: Boolean) {
         val seconds = com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.wakeDelay(this)
-        if (!parked || seconds <= 0 || isSessionUpOrForming() ||
+        if (!parked || isSessionUpOrForming() ||
             SettingsActivity.isVisible ||
             !com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.canDelayWake(this)) return
+        val introNow = com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.shouldPlayPowerIntro(this) &&
+            !commManager.isConnected
+        if (seconds <= 0 || introNow) {
+            // Dedicated mode: start splash immediately on power connect (no delay, no app-home flash).
+            if (introNow) {
+                val dbNow = SystemClock.elapsedRealtime()
+                if (dbLastIntroLaunch >= 0L && dbNow - dbLastIntroLaunch < 2500L) return
+                dbLastIntroLaunch = dbNow
+                cancelDbDisplayWake()
+                dbDisplayRelockAttempted = false
+                dbSequenceToken = dbNow
+                dbSequenceWirelessPending = false
+                dbSequenceVideoDone = false
+                dbSequenceMinimum = 0L
+                com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power display: immediate intro on power connect")
+                dbStartTimedIntro()
+            }
+            return
+        }
         cancelDbDisplayWake()
         dbDisplayRelockAttempted = false
         val duration = seconds * 1000L
@@ -2865,6 +2895,7 @@ class DriveBridgePowerIntroActivity : Activity() {
 
     private fun dbStartTimedIntro() {
         if (!dbPowerSequenceActive()) return
+        if (dbSequenceJob?.isActive == true) return
         if (!isExternalPowerPresent() ||
             !com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.shouldPlayPowerIntro(this)) {
             dbFinishTimedSequence(true)
@@ -2935,7 +2966,15 @@ class DriveBridgePowerIntroActivity : Activity() {
         }
         if (dbDisplayWakePending()''')
     source = once(source, "    private fun launchMainActivityOnBoot() {", '''    private fun launchMainActivityOnBoot() {
-        if (dbPowerSequenceActive()) return''')
+        if (dbPowerSequenceActive()) return
+        // Dedicated power intro is shown by timed intro; never flash MainActivity.
+        if (isExternalPowerPresent() && !commManager.isConnected &&
+            com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.shouldPlayPowerIntro(this)) {
+            if (SystemClock.elapsedRealtime() - dbLastIntroLaunch > 2500L) {
+                dbStartTimedIntro()
+            }
+            return
+        }''')
     source = once(source, "    private fun launchMainActivityForBluetooth() {", '''    private fun launchMainActivityForBluetooth() {
         if (dbPowerSequenceActive()) return''')
     source = once(source, '''    override fun onDestroy() {
