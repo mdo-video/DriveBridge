@@ -12,71 +12,57 @@ def apply_visual_handoff(root):
 
     (base / "drivebridge/PowerVisualCover.kt").write_text(COVER, encoding="utf-8")
     cover = "com.andrerinas.openheadunit.drivebridge.PowerVisualCover"
-    edit("aap/AapService.kt",
-         '                    com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power: disconnected")',
-         f'                    {cover}.hide("power disconnected")\n'
-         '                    com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power: disconnected")')
-    edit("aap/AapService.kt", "    override fun onDestroy() {",
-         f'    override fun onDestroy() {{\n        {cover}.hide("service destroyed")')
+
+    # Diagnostica persistente con timestamp e motivo di ogni transizione.
     edit("connection/DriveBridgeDiagnostics.kt",
          "        val elapsed = (SystemClock.elapsedRealtime() - start) / 1000",
          '        android.util.Log.i("DriveBridgeDiag", "monoMs=${SystemClock.elapsedRealtime()} $event")\n'
          "        val elapsed = (SystemClock.elapsedRealtime() - start) / 1000")
+
+    # Passa il motivo di terminazione a onCompletion / errore / distruzione.
     edit("aap/AapService.kt",
          "    fun dbPowerSequenceVideoEnded(token: Long) {\n        if (dbPowerSequenceActive(token)) dbSequenceVideoDone = true\n    }",
          """    fun dbPowerSequenceVideoEnded(token: Long, reason: String) {
         com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Intro terminal token=$token reason=$reason")
         if (dbPowerSequenceActive(token)) dbSequenceVideoDone = true
     }""")
+
+    # dbStartTimedIntro: non mostrare cover durante la splash. Attendi onCompletion.
     edit("aap/AapService.kt",
          "        dbSequenceMinimum = SystemClock.elapsedRealtime() + 10_000L\n        dbStartCheckedWake()",
-         f"""        MainActivity.waitingAfterPowerIntro = true
-        {cover}.show(this, "before screen wake")
+         """        MainActivity.waitingAfterPowerIntro = true
         dbSequenceMinimum = SystemClock.elapsedRealtime()
         dbStartCheckedWake()""")
-    edit("aap/AapService.kt",
-         """        dbStartCheckedWake()
-        try {
-            startActivity(Intent(this, com.andrerinas.openheadunit.drivebridge.DriveBridgePowerIntroActivity::class.java).apply {""",
-         f"""        {cover}.afterDraw {{
-        if (!dbPowerSequenceActive(token) || !isExternalPowerPresent()) return@afterDraw
-        dbStartCheckedWake()
-        try {{
-            startActivity(Intent(this, com.andrerinas.openheadunit.drivebridge.DriveBridgePowerIntroActivity::class.java).apply {{""")
-    edit("aap/AapService.kt",
-         """            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Timed intro: launch failed " + e.javaClass.simpleName)
-        }
-        dbSequenceJob = serviceScope.launch {""",
-         """            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Timed intro: launch failed " + e.javaClass.simpleName)
-        }
-        }
-        dbSequenceJob = serviceScope.launch {""")
-    edit("aap/AapService.kt",
-         '            if (source == "external power back") dbStartCheckedWake() else ScreenPower.wakeBriefly(this)\n            dbStartTimedIntro()',
-         "            dbStartTimedIntro()")
+
+    # Attendi il completamento effettivo del video, non l'età dell'Activity.
     edit("aap/AapService.kt",
          """                val limit = dbSequenceMinimum + 5000L
-                while (dbPowerSequenceActive(token) &&
-                    SystemClock.elapsedRealtime() < limit &&
-                    (!dbSequenceVideoDone || SystemClock.elapsedRealtime() < dbSequenceMinimum)) {""",
+                 while (dbPowerSequenceActive(token) &&
+                     SystemClock.elapsedRealtime() < limit &&
+                     (!dbSequenceVideoDone || SystemClock.elapsedRealtime() < dbSequenceMinimum)) {""",
          """                // Playback completion, not Activity age, owns the visual handoff.
-                while (dbPowerSequenceActive(token) && !dbSequenceVideoDone) {""")
+                 while (dbPowerSequenceActive(token) && !dbSequenceVideoDone) {""")
+
+    # turnScreenOn: durante una sequenza di power intro attiva, non lanciare mai
+    # MainActivity/Home. Accendi solo lo schermo; la splash gestisce il primo piano.
+    edit("aap/AapService.kt",
+         '        val dbLegacyDark = source == "external power back" && dbCarWakeAllowed() &&',
+         f'''        // Dedicated mode: if a power intro sequence is active, never launch Home over it.
+        if (source == "external power back" && dbPowerSequenceActive()) {{
+            com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power intro: wake during intro, no Home launch")
+            if (source == "external power back") dbStartCheckedWake() else ScreenPower.wakeBriefly(this)
+            return
+        }}
+        val dbLegacyDark = source == "external power back" && dbCarWakeAllowed() &&''')
+
+    # dbFinishTimedSequence: mostra cover SOLO dopo onCompletion, durante il passaggio ad AA.
     edit("aap/AapService.kt",
          "        com.andrerinas.openheadunit.drivebridge.DriveBridgePowerIntroActivity.close()",
          f"""        if (showProjection && isExternalPowerPresent()) {cover}.show(this, "intro to AA handoff")
         else {cover}.hide("power lost or service destroyed")
         com.andrerinas.openheadunit.drivebridge.DriveBridgePowerIntroActivity.close()""")
-    # Restore the normal covered Home fallback; the old guard called an inactive
-    # intro and returned without ever raising the waiting window.
-    edit("aap/AapService.kt",
-         """        // Dedicated power intro is shown by timed intro; never flash MainActivity.
-        if (isExternalPowerPresent() && !commManager.isConnected &&
-            com.andrerinas.openheadunit.drivebridge.DriveBridgeDeviceMode.shouldPlayPowerIntro(this)) {
-            if (SystemClock.elapsedRealtime() - dbLastIntroLaunch > 2500L) {
-                dbStartTimedIntro()
-            }
-            return
-        }""", "")
+
+    # DriveBridgePowerIntroActivity: diagnostica posizione/durata a ogni transizione.
     name = "drivebridge/DriveBridgePowerIntroActivity.kt"
     edit(name, '        DriveBridgeDiagnostics.record("Timed intro: $event focus="',
          '        val position = try { player?.currentPosition ?: -1 } catch (_: Exception) { -1 }\n'
@@ -102,12 +88,26 @@ def apply_visual_handoff(root):
          '    private fun releasePlayer() {\n        logState("release player")\n        val mp = player')
     edit(name, "        fun close() { current?.get()?.finish() }",
          '        fun close() { current?.get()?.let { it.logState("service requested finish"); it.finish() } }')
-    # Consumption by the TextureView is later than decoder output/release.
+
+    # AA TextureView: nasconde cover al primo fotogramma effettivamente visualizzato.
     edit("view/TextureProjectionView.kt",
          "    override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) {",
          f"""    override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) {{
         {cover}.hide("AA texture frame displayed")
         com.andrerinas.openheadunit.main.MainActivity.waitingAfterPowerIntro = false""")
+
+    # Cover nascosta alla disconnessione alimentazione e alla distruzione del servizio.
+    edit("aap/AapService.kt",
+         '                    com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power: disconnected")',
+         f'                    {cover}.hide("power disconnected")\n'
+         '                    com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics.record("Power: disconnected")')
+    edit("aap/AapService.kt", "    override fun onDestroy() {",
+         f'    override fun onDestroy() {{\n        {cover}.hide("service destroyed")')
+
+    # Power disconnected: annulla anche la sequenza di attesa visiva.
+    edit("aap/AapService.kt",
+         "                    cancelDbDisplayWake()\n                    dbPowerLostAt = SystemClock.elapsedRealtime()",
+         "                    cancelDbDisplayWake()\n                    {cover}.hide(\"power disconnected\")\n                    dbPowerLostAt = SystemClock.elapsedRealtime()".replace("{cover}", cover))
 
 
 COVER = r'''package com.andrerinas.openheadunit.drivebridge
@@ -123,23 +123,6 @@ import com.andrerinas.openheadunit.connection.DriveBridgeDiagnostics
 object PowerVisualCover {
     private var view: View? = null
     private var manager: WindowManager? = null
-    private var drawn = false
-    private var ready: (() -> Unit)? = null
-
-    fun afterDraw(action: () -> Unit) {
-        if (view == null || drawn) action() else {
-            ready = action
-            // A sleeping display may defer drawing until it is powered on.
-            view?.postDelayed({
-                val pending = ready
-                ready = null
-                if (pending != null) {
-                    DriveBridgeDiagnostics.record("Visual cover attached; display asleep draw fallback")
-                    pending()
-                }
-            }, 120L)
-        }
-    }
 
     fun show(context: Context, reason: String) {
         if (view != null) return
@@ -149,18 +132,6 @@ object PowerVisualCover {
             setBackgroundColor(Color.BLACK)
             setOnLongClickListener { hide("user long press"); true }
         }
-        drawn = false
-        black.viewTreeObserver.addOnDrawListener {
-            if (!drawn) {
-                drawn = true
-                black.post {
-                    DriveBridgeDiagnostics.record("Visual cover black frame submitted")
-                    val action = ready
-                    ready = null
-                    action?.invoke()
-                }
-            }
-        }
         val params = WindowManager.LayoutParams(
             -1, -1, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -168,7 +139,6 @@ object PowerVisualCover {
             PixelFormat.OPAQUE
         )
         try {
-            // Synchronous attachment precedes the explicit wake request.
             wm.addView(black, params)
             manager = wm
             view = black
@@ -181,7 +151,6 @@ object PowerVisualCover {
     fun hide(reason: String) {
         val old = view ?: return
         view = null
-        ready = null
         try { manager?.removeViewImmediate(old) } catch (_: Exception) {}
         manager = null
         DriveBridgeDiagnostics.record("Visual cover removed reason=$reason")
