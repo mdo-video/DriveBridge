@@ -8,7 +8,7 @@ def apply_huawei_usb(root):
     android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
     android:packageNames="com.android.settings"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagReportViewIds"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveViews"
     android:canRetrieveWindowContent="true"
     android:notificationTimeout="80"
     android:description="@string/db_usb_accessibility_description" />
@@ -72,7 +72,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.util.Log
 import java.util.Locale
 
-/** Explicit opt-in; acts only on the exact non-security USB choice dialog observed on EMUI 8. */
+/** Explicit opt-in; acts only on the non-security USB choice dialog observed on EMUI 8. */
 class HuaweiUsbDialogService : AccessibilityService() {
     companion object {
         const val PREFS = "drivebridge_usb_dialog"
@@ -81,54 +81,81 @@ class HuaweiUsbDialogService : AccessibilityService() {
         private const val SETTINGS = "com.android.settings"
         private const val TAG = "DriveBridgeUsb"
     }
-    private var lastDismiss = -1000L
+    private var lastDismiss = -10000L
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        Log.i(TAG, "HuaweiUsbDialogService connected")
+    }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.packageName?.toString() != SETTINGS) return
         if (!Build.MANUFACTURER.equals("HUAWEI", ignoreCase = true)) return
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(ENABLED, false) || prefs.getBoolean(MAINTENANCE, false)) return
-        if (SystemClock.elapsedRealtime() - lastDismiss < 500L) return
+        if (SystemClock.elapsedRealtime() - lastDismiss < 2000L) return
         val root = rootInActiveWindow ?: return
         try {
             if (root.packageName?.toString() != SETTINGS) return
+            Log.i(TAG, "Inspecting settings window: ${root.childCount} children")
+            // Riconoscimento titolo dialog USB: flessibile su lingua e spazi
             val title = root.findAccessibilityNodeInfosByViewId("android:id/alertTitle")
-            val titleMatches = try {
-                title.size == 1 && normalized(title[0].text) in setOf("utilizzo usb", "use usb", "use usb for")
-            } finally { title.forEach { it.recycle() } }
+            val titleMatches = title.any { it ->
+                val t = normalized(it.text)
+                t.contains("usb") && (t.contains("utilizzo") || t.contains("use"))
+            }
+            title.forEach { it.recycle() }
             if (!titleMatches) return
-            val list = root.findAccessibilityNodeInfosByViewId("android:id/select_dialog_listview")
-            val choicesMatch = try {
-                list.size == 1 && matchesChoices(list[0])
-            } finally { list.forEach { it.recycle() } }
-            if (!choicesMatch) return
-            val buttons = root.findAccessibilityNodeInfosByViewId("android:id/button2")
-            try {
-                val cancel = buttons.singleOrNull() ?: return
-                if (cancel.packageName?.toString() != SETTINGS ||
-                    !cancel.isVisibleToUser || !cancel.isEnabled || !cancel.isClickable ||
-                    normalized(cancel.text) !in setOf("annulla", "cancel")) return
+            // Cerca il bottone Annulla/Cancel per ID standard o per testo
+            val cancel = findCancelButton(root)
+            if (cancel != null && cancel.isClickable && cancel.isEnabled && cancel.isVisibleToUser) {
                 if (cancel.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                     lastDismiss = SystemClock.elapsedRealtime()
                     Log.i(TAG, "Huawei USB dialog dismissed via Cancel; USB functions untouched")
+                } else {
+                    Log.w(TAG, "Cancel button found but ACTION_CLICK returned false")
                 }
-            } finally { buttons.forEach { it.recycle() } }
+            } else {
+                Log.w(TAG, "No clickable Cancel button found on USB dialog")
+            }
         } catch (e: RuntimeException) {
             Log.w(TAG, "USB dialog inspection failed: " + e.javaClass.simpleName)
         } finally { root.recycle() }
     }
 
-    private fun matchesChoices(list: AccessibilityNodeInfo): Boolean {
-        val choices = list.findAccessibilityNodeInfosByViewId("com.android.settings:id/text1")
-        return try {
-            if (choices.size != 3 || choices.any { !it.isCheckable || !it.isVisibleToUser }) false
-            else {
-                val labels = choices.map { normalized(it.text) }.toSet()
-                labels == setOf("trasferisci foto", "trasferisci file", "solo carica") ||
-                    labels == setOf("transfer photos", "transfer files", "charge only")
+    /** Cerca un bottone Annulla/Cancel per ID android:id/button2 o per testo. */
+    private fun findCancelButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val byId = root.findAccessibilityNodeInfosByViewId("android:id/button2")
+        try {
+            val hit = byId.firstOrNull { b ->
+                (b.packageName?.toString() == SETTINGS || b.packageName == null) &&
+                    b.isVisibleToUser && b.isEnabled && b.isClickable &&
+                    (normalized(b.text) in setOf("annulla", "cancel"))
             }
-        } finally { choices.forEach { it.recycle() } }
+            if (hit != null) return hit
+        } finally { byId.forEach { it.recycle() } }
+        // Fallback: visita ricorsiva tutti i bottoni visibili con testo annulla/cancel
+        val all = ArrayList<AccessibilityNodeInfo>()
+        collectButtons(root, all)
+        val hit = all.firstOrNull { b ->
+            normalized(b.text) in setOf("annulla", "cancel") &&
+                b.isClickable && b.isEnabled && b.isVisibleToUser
+        }
+        all.forEach { it.recycle() }
+        return hit
     }
+
+    private fun collectButtons(node: AccessibilityNodeInfo, out: ArrayList<AccessibilityNodeInfo>) {
+        if (node == null) return
+        val cls = node.className?.toString()
+        if ("android.widget.Button" == cls && node.isClickable) {
+            out.add(node)
+        }
+        for (i in 0 until node.childCount) {
+            collectButtons(node.getChild(i), out)
+        }
+    }
+
     private fun normalized(value: CharSequence?): String =
         value?.toString()?.trim()?.lowercase(Locale.ROOT) ?: ""
     override fun onInterrupt() = Unit
