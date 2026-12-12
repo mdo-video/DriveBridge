@@ -18,8 +18,8 @@ def prepare(root):
     source = replace_one(source, r'^([ \t]*applicationId\s*=\s*)"(?:com\.andrerinas\.headunitrevived|it\.mdovideo\.drivebridge)"', rf'\g<1>"{NEW_ID}"')
     source = replace_one(source, r'^([ \t]*minSdk\s*=\s*)\d+', r'\g<1>26')
     source = re.sub(r'^([ \t]*minSdk\s*=\s*)(?:16|21)\b', r'\g<1>26', source, flags=re.M)
-    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.16.7-alpha01"')
-    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>30')
+    source = replace_one(source, r'^([ \t]*versionName\s*=\s*)"[^"\n]+"', r'\g<1>"0.16.8-alpha01"')
+    source = replace_one(source, r'^([ \t]*versionCode\s*=\s*)\d+', r'\g<1>31')
     gradle.write_text(source, encoding="utf-8")
     for path in (root / "app/src/main/res").glob("values*/strings.xml"):
         original = path.read_text(encoding="utf-8")
@@ -627,13 +627,13 @@ class DriveBridgeHome(
     onUpdates: () -> Unit,
     onExit: () -> Unit
 ) : ScrollView(context) {
-    private val bg = Color.rgb(17, 21, 24)
-    private val surface = Color.rgb(29, 35, 40)
-    private val textMain = Color.rgb(232, 238, 241)
-    private val muted = Color.rgb(170, 184, 192)
-    private val accent = Color.rgb(169, 214, 225)
+    private val bg = Color.rgb(12, 19, 32)
+    private val surface = Color.rgb(24, 39, 61)
+    private val textMain = Color.rgb(241, 245, 251)
+    private val muted = Color.rgb(180, 193, 214)
+    private val accent = Color.rgb(145, 180, 255)
     private val green = Color.rgb(149, 216, 179)
-    private val ink = Color.rgb(23, 49, 57)
+    private val ink = Color.rgb(17, 35, 65)
     private val title: TextView
     private val detail: TextView
     private val network: TextView
@@ -681,11 +681,11 @@ class DriveBridgeHome(
         MaterialButton(context).apply {
             text = value; isAllCaps = false; textSize = 15f
             minHeight = dp(56); minimumHeight = dp(56)
-            cornerRadius = dp(26)
+            cornerRadius = dp(20)
             backgroundTintList = ColorStateList.valueOf(if (primary) accent else surface)
             setTextColor(if (primary) ink else textMain)
             if (!primary) {
-                strokeColor = ColorStateList.valueOf(Color.rgb(65, 79, 87))
+                strokeColor = ColorStateList.valueOf(Color.rgb(54, 75, 106))
                 strokeWidth = dp(1)
             }
             setOnClickListener { callback() }
@@ -759,9 +759,9 @@ class DriveBridgeHome(
         content.addFull(cancel, 4)
         content.addFull(projection, 4)
 
-        val divider = View(context).apply { setBackgroundColor(Color.rgb(49, 60, 67)) }
+        val divider = View(context).apply { setBackgroundColor(Color.rgb(48, 65, 92)) }
         root.addView(divider, LinearLayout.LayoutParams(-1, dp(1)))
-        val footer = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        val footer = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; background = shape(surface, 24); setPadding(dp(6),dp(4),dp(6),dp(4)) }
         val items = listOf("Impostazioni" to onSettings, "Diagnostica" to onDiagnostics, "Aggiornamenti" to onUpdates, "Esci" to onExit)
         val footerIcons = intArrayOf(R.drawable.ic_db_settings, R.drawable.ic_db_diagnostics, R.drawable.ic_db_update, R.drawable.ic_db_apps)
         items.forEachIndexed { index, item ->
@@ -777,8 +777,8 @@ class DriveBridgeHome(
                 maxLines = 2
                 gravity = Gravity.CENTER
                 strokeWidth = 0
-                backgroundTintList = ColorStateList.valueOf(bg)
-                setTextColor(muted)
+                backgroundTintList = ColorStateList.valueOf(surface)
+                setTextColor(textMain)
             }
             footer.addView(button, LinearLayout.LayoutParams(0, -2, 1f).apply { if (index < items.lastIndex) marginEnd = dp(2) })
         }
@@ -1002,11 +1002,11 @@ class DriveBridgeSettings(
     private val advanced: () -> Unit
 ) : ScrollView(host) {
     private val settings = App.provide(host).settings
-    private val bg = Color.rgb(17, 21, 24)
-    private val surface = Color.rgb(29, 35, 40)
-    private val fg = Color.rgb(232, 238, 241)
-    private val muted = Color.rgb(170, 184, 192)
-    private val accent = Color.rgb(169, 214, 225)
+    private val bg = Color.rgb(12, 19, 32)
+    private val surface = Color.rgb(24, 39, 61)
+    private val fg = Color.rgb(241, 245, 251)
+    private val muted = Color.rgb(180, 193, 214)
+    private val accent = Color.rgb(145, 180, 255)
     private val panel: LinearLayout
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = (View.MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight).coerceAtLeast(1)
@@ -1029,7 +1029,7 @@ class DriveBridgeSettings(
         panel.full(text(name, 13f, accent, true), 20)
         return LinearLayout(host).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(surface, 20)
+            background = rounded(surface, 22).apply { setStroke(dp(1), Color.rgb(48, 65, 92)) }
             setPadding(dp(16), dp(6), dp(16), dp(6))
             panel.full(this, 8)
         }
