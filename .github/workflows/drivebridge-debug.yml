@@ -49,7 +49,20 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-drivebridge-gradle-v1-
       - name: Apply DriveBridge identity
-        run: python3 tools/drivebridge_prepare.py receiver
+        run: |
+          python3 tools/drivebridge_prepare.py receiver
+          python3 tools/apply_mdo_launcher.py receiver/app/src/main
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p=Path('receiver/app/build.gradle.kts')
+          s=p.read_text()
+          s,n=re.subn(r'^([ \t]*versionName\s*=\s*)"[^"\n]+"',r'\g<1>"0.16.10-alpha01"',s,count=1,flags=re.M)
+          assert n==1
+          s,n=re.subn(r'^([ \t]*versionCode\s*=\s*)\d+',r'\g<1>33',s,count=1,flags=re.M)
+          assert n==1
+          p.write_text(s)
+          PY
       - name: Install Android SDK and native toolchain
         shell: bash
         run: |
